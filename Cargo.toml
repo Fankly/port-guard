@@ -5,7 +5,13 @@ edition = "2024"
 publish = false
 
 [workspace]
-members = ["src-tauri"]
+members = [
+    "src-tauri",
+    "crates/port-guard-events",
+    "crates/port-guard-ipc",
+    "crates/port-guard-store",
+    "crates/port-guard-service",
+]
 default-members = ["."]
 resolver = "3"
 

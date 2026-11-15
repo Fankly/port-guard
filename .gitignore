@@ -18,3 +18,5 @@ __pycache__/
 /src-tauri/gen/schemas/
 .npm-cache/
 .cargo-home/
+.port-guard-dev/
+.toolchain/

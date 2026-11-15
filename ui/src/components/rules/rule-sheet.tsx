@@ -84,6 +84,7 @@ export function RuleSheet({ mode, rule, rules, onClose, onSave }: Props) {
     name.trim().length > 0 &&
     portValid &&
     protocols.length > 0 &&
+    sources.length > 0 &&
     !overlapping
 
   function toggleProtocol(protocol: Protocol) {
@@ -140,7 +141,9 @@ export function RuleSheet({ mode, rule, rules, onClose, onSave }: Props) {
             ? '端口应为 1–65535 之间的整数。'
             : overlapping
               ? `端口 ${portNumber} 已被「${overlapping.name}」占用。`
-              : '请至少选择一种协议。',
+              : sources.length === 0
+                ? '请至少添加一个白名单来源。'
+                : '请至少选择一种协议。',
       )
       return
     }
@@ -377,7 +380,7 @@ export function RuleSheet({ mode, rule, rules, onClose, onSave }: Props) {
                 {sources.length === 0 && (
                   <div className="flex items-center gap-2 border-2 border-dashed border-ink bg-paper px-3 py-3 font-mono text-[12px] leading-[1.6]">
                     <ShieldCheck className="size-4 shrink-0" strokeWidth={2.4} />
-                    还没有来源地址。保存后，这个端口将拒绝所有外部访问。
+                    请至少添加一个白名单来源后保存应用配置。
                   </div>
                 )}
               </div>

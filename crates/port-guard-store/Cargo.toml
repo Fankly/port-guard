@@ -1,0 +1,15 @@
+[package]
+name = "port-guard-store"
+version = "0.1.0"
+edition = "2024"
+publish = false
+description = "SQLite adapter for Port Guard access events, alerts, gaps and audit"
+
+[dependencies]
+anyhow = "1"
+port-guard-events = { path = "../port-guard-events" }
+rusqlite = { version = "0.32", features = ["bundled"] }
+serde_json = "1"
+
+[dev-dependencies]
+tempfile = "3"

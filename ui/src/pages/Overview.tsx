@@ -426,10 +426,12 @@ export default function Overview({
 
           <div className="flex-1 px-5 py-4">
             <div className="relative">
-              <span
-                className="absolute bottom-2 left-[5px] top-2 w-0.5 bg-ink"
-                aria-hidden="true"
-              />
+              {operations.length > 0 && (
+                <span
+                  className="absolute bottom-2 left-[5px] top-2 w-0.5 bg-ink"
+                  aria-hidden="true"
+                />
+              )}
               {operations.slice(0, 3).map(operation => (
                 <div
                   key={operation.id}

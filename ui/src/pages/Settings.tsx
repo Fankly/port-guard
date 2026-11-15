@@ -492,7 +492,7 @@ export default function Settings({
           title="清空应用数据？"
           description={
             desktop
-              ? '本机 SQLite 中的规则、操作日志和设置都会被重置。该操作不会修改系统防火墙。'
+              ? '本机 SQLite 中的规则、操作记录、已采集访问日志和设置都会被重置。该操作不会修改系统防火墙。'
               : '本机预览中的规则、操作日志和设置都会被重置。该操作只影响浏览器 localStorage，不会修改系统防火墙。'
           }
           confirmLabel="清空应用数据"

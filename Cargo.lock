@@ -2520,6 +2520,54 @@ dependencies = [
 ]
 
 [[package]]
+name = "port-guard-events"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "rusqlite",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "port-guard-ipc"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "port-guard-events",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "port-guard-service"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "libc",
+ "pf-probe",
+ "port-guard-events",
+ "port-guard-ipc",
+ "port-guard-store",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "port-guard-store"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "port-guard-events",
+ "rusqlite",
+ "serde_json",
+ "tempfile",
+]
+
+[[package]]
 name = "portable-atomic"
 version = "1.15.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"

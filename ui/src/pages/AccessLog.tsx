@@ -139,7 +139,7 @@ export default function AccessLog({ platform }: { platform: PlatformId }) {
             </span>
             <div className="num mt-1 font-sans text-[30px] font-black leading-[0.9]">
               {formatNumber(total)}{' '}
-              <span className="font-mono text-[12px] font-bold">次访问</span>
+              <span className="font-mono text-[12px] font-bold">条已采集记录</span>
             </div>
             <p className="mt-1 font-mono text-[11px]">最近一条记录于 {latest}</p>
           </div>
@@ -162,7 +162,7 @@ export default function AccessLog({ platform }: { platform: PlatformId }) {
           icon={<ShieldAlert className="size-4" strokeWidth={2.6} />}
           label="覆盖端口"
           value={String(new Set(accessEvents.map(event => event.port)).size)}
-          hint="规则范围内"
+          hint="已读取的系统日志"
         />
       </Card>
 
@@ -189,7 +189,7 @@ export default function AccessLog({ platform }: { platform: PlatformId }) {
             <Select
               value={port}
               onChange={event => setPort(event.target.value)}
-              aria-label="目标端口"
+              aria-label="本机端口"
               className="w-[124px]"
             >
               <option value="all">全部端口</option>
@@ -323,7 +323,7 @@ export default function AccessLog({ platform }: { platform: PlatformId }) {
         {filtered.length === 0 && (
           <EmptyState
             icon={<Search className="size-6" strokeWidth={2.4} />}
-            title="没有符合条件的访问"
+            title={logs.data?.status === 'connected' || accessEvents.length > 0 ? '没有符合条件的记录' : '日志源尚未就绪'}
             description={logs.data?.status === 'connected' ? '当前已采集记录中没有匹配项；未采集或未记录 log 的流量不在统计范围内。' : logs.data?.message ?? '请检查上方日志源状态。'}
             action={
               <Button variant="secondary" size="sm" onClick={clearFilters}>

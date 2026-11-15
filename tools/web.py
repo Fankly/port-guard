@@ -4,15 +4,18 @@
 python3 tools/web.py                 # serve ui/dist and API at :1422
 python3 tools/web.py --api-only      # API at :1421 for the Vite dev proxy
 python3 tools/web.py --dev           # API at :1421 and Vite UI at :1420
+python3 tools/web.py --dev --port 1423 --ui-port 1424  # use other ports
 Use --database to isolate a test. By default this shares the desktop database.
 """
 import argparse
+import errno
 import functools
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
 from pathlib import Path
 import shutil
+import socket
 import subprocess
 import sys
 import threading
@@ -20,6 +23,36 @@ import threading
 ROOT = Path(__file__).resolve().parents[1]
 MAX_BODY = 1024 * 1024
 COMMANDS = {'load_state', 'save_state', 'reset_state', 'preview_policy', 'app_info', 'read_system_rules', 'read_access_logs'}
+
+
+def port_number(value):
+    port = int(value)
+    if not 1 <= port <= 65535:
+        raise argparse.ArgumentTypeError('Port must be between 1 and 65535')
+    return port
+
+
+def check_ui_port(port):
+    # Vite must bind this port itself; check before starting the Rust worker.
+    # --strictPort also catches a listener appearing after this check.
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as listener:
+        listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        listener.bind(('127.0.0.1', port))
+
+
+def report_bind_error(error, port, name, ui_port=None):
+    if error.errno != errno.EADDRINUSE:
+        raise error
+    message = f'{name} port {port} on 127.0.0.1 is already in use.'
+    if ui_port is not None:
+        message += (
+            f'\nIf Port Guard is already running, open http://127.0.0.1:{ui_port}.'
+            '\nOtherwise stop the existing server, or choose free ports:'
+            '\n  npm run dev -- --port <API_PORT> --ui-port <UI_PORT> (from ui/)'
+        )
+    else:
+        message += '\nStop the existing server, or use --port <PORT>.'
+    raise SystemExit(message) from None
 
 
 def database_path():
@@ -127,42 +160,59 @@ class Handler(SimpleHTTPRequestHandler):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--database', type=Path, default=database_path())
-    parser.add_argument('--port', type=int)
+    parser.add_argument('--port', type=port_number, help='HTTP/API port (default: 1421 for API, 1422 for static UI)')
+    parser.add_argument('--ui-port', type=port_number, help='Vite UI port for --dev (default: 1420)')
     parser.add_argument('--api-only', action='store_true')
     parser.add_argument('--dev', action='store_true', help='Start the API and Vite together')
     options = parser.parse_args()
     api_only = options.api_only or options.dev
-    port = options.port or (1421 if api_only else 1422)
-    if options.dev and port != 1421:
-        parser.error('--dev uses API port 1421, matching the Vite proxy')
+    port = options.port if options.port is not None else (1421 if api_only else 1422)
+    ui_port = options.ui_port if options.ui_port is not None else 1420
+    if options.ui_port is not None and not options.dev:
+        parser.error('--ui-port requires --dev')
+    if options.dev and port == ui_port:
+        parser.error('--port and --ui-port must be different')
     if options.dev and not shutil.which('npm'):
         parser.error('Install Node.js 20.19+ and npm first')
     if not api_only and not (ROOT / 'ui/dist/index.html').exists():
         parser.error('Build the UI first: npm --prefix ui run build')
-    worker = Worker(options.database.resolve())
-    vite = None
     try:
         server = ThreadingHTTPServer(('127.0.0.1', port), functools.partial(Handler, directory=str(ROOT / 'ui/dist')))
+    except OSError as error:
+        report_bind_error(error, port, 'API' if api_only else 'HTTP', ui_port if options.dev else None)
+    worker = None
+    vite = None
+    try:
+        if options.dev:
+            try:
+                check_ui_port(ui_port)
+            except OSError as error:
+                report_bind_error(error, ui_port, 'UI', ui_port)
+        worker = Worker(options.database.resolve())
         server.worker = worker
         server.api_only = api_only
         server.allowed_hosts = {f'{host}:{port}' for host in ('localhost', '127.0.0.1')}
-        server.allowed_origins = {f'http://{host}:{value}' for host in ('localhost', '127.0.0.1') for value in (port, 1420)}
+        server.allowed_origins = {f'http://{host}:{value}' for host in ('localhost', '127.0.0.1') for value in (port, ui_port)}
         print(f'Browser backend: http://127.0.0.1:{port}', flush=True)
         print(f'SQLite: {options.database}', flush=True)
         try:
             if options.dev:
-                vite = subprocess.Popen([shutil.which('npm'), '--prefix', str(ROOT / 'ui'), 'run', 'dev:ui'], cwd=ROOT)
+                env = os.environ.copy()
+                env['PORT_GUARD_API_PORT'] = str(port)
+                vite = subprocess.Popen(
+                    [shutil.which('npm'), '--prefix', str(ROOT / 'ui'), 'run', 'dev:ui', '--', '--port', str(ui_port)],
+                    cwd=ROOT, env=env,
+                )
                 def watch_vite():
                     vite.wait()
                     server.shutdown()
                 threading.Thread(target=watch_vite, daemon=True).start()
-                print('Browser UI: http://127.0.0.1:1420', flush=True)
+                print(f'Browser UI: http://127.0.0.1:{ui_port}', flush=True)
             server.serve_forever()
         except KeyboardInterrupt:
             pass
-        finally:
-            server.server_close()
     finally:
+        server.server_close()
         if vite is not None and vite.poll() is None:
             vite.terminate()
             try:
@@ -170,7 +220,8 @@ def main():
             except subprocess.TimeoutExpired:
                 vite.kill()
                 vite.wait(timeout=5)
-        worker.close()
+        if worker is not None:
+            worker.close()
     if vite is not None and vite.returncode not in (None, 0, -15):
         raise SystemExit(vite.returncode)
 

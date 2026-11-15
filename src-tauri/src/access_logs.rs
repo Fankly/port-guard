@@ -38,6 +38,46 @@ fn choose_interface(interfaces: &[String], preferred: &str) -> Option<String> {
         .cloned()
 }
 
+fn access_record(event: &pf_probe::pflog::Event, index: usize) -> AccessRecord {
+    AccessRecord {
+        id: format!(
+            "{}:{index}:{}:{}:{}:{}:{}:{}:{}",
+            event.timestamp_ns,
+            event.direction,
+            event.ruleset,
+            event.rule,
+            event.subrule,
+            event.source_ip,
+            event.source_port,
+            event.destination_port
+        ),
+        timestamp_ms: event.timestamp_ns / 1_000_000,
+        source: if event.direction == "in" {
+            &event.source_ip
+        } else {
+            &event.destination_ip
+        }
+        .clone(),
+        local: if event.direction == "in" {
+            &event.destination_ip
+        } else {
+            &event.source_ip
+        }
+        .clone(),
+        port: if event.direction == "in" {
+            event.destination_port
+        } else {
+            event.source_port
+        },
+        source_port: event.source_port,
+        destination_port: event.destination_port,
+        protocol: event.protocol.into(),
+        result: event.action.into(),
+        direction: event.direction.into(),
+        rule_label: format!("{} #{} / {}", event.ruleset, event.rule, event.subrule),
+    }
+}
+
 pub fn read_access_logs(store: &Store) -> Result<LogSnapshot> {
     let now_ms = SystemTime::now().duration_since(UNIX_EPOCH)?.as_millis() as u64;
     let state = store.load()?;
@@ -81,39 +121,7 @@ pub fn read_access_logs(store: &Store) -> Result<LogSnapshot> {
                                 .events
                                 .iter()
                                 .enumerate()
-                                .map(|(index, event)| AccessRecord {
-                                    id: format!(
-                                        "{}:{index}:{}:{}",
-                                        event.timestamp_ns, event.ruleset, event.rule
-                                    ),
-                                    timestamp_ms: event.timestamp_ns / 1_000_000,
-                                    source: if event.direction == "in" {
-                                        &event.source_ip
-                                    } else {
-                                        &event.destination_ip
-                                    }
-                                    .clone(),
-                                    local: if event.direction == "in" {
-                                        &event.destination_ip
-                                    } else {
-                                        &event.source_ip
-                                    }
-                                    .clone(),
-                                    port: if event.direction == "in" {
-                                        event.destination_port
-                                    } else {
-                                        event.source_port
-                                    },
-                                    source_port: event.source_port,
-                                    destination_port: event.destination_port,
-                                    protocol: event.protocol.into(),
-                                    result: event.action.into(),
-                                    direction: event.direction.into(),
-                                    rule_label: format!(
-                                        "{} #{} / {}",
-                                        event.ruleset, event.rule, event.subrule
-                                    ),
-                                })
+                                .map(|(index, event)| access_record(event, index))
                                 .collect();
                         }
                         Err(error) => {
@@ -189,6 +197,9 @@ mod tests {
             1
         );
         assert_eq!(store.access_records(&[], 7, 86400000).unwrap().len(), 1);
+        let state = serde_json::from_value(serde_json::json!({"rules":[],"operations":[],"preferences":{"interface":"en0","logInterface":"pflog0","retention":"7","launchAtLogin":false,"notifyBlocked":false,"notifyLogGap":false}})).unwrap();
+        store.save(&state).unwrap();
+        assert_eq!(store.access_records(&[], 7, 86400000).unwrap().len(), 1);
         assert!(
             store
                 .access_records(&[], 7, 8 * 86400000)
@@ -196,5 +207,43 @@ mod tests {
                 .is_empty()
         );
         assert!(store.access_records(&[], 0, 1).is_err());
+    }
+
+    #[test]
+    fn native_event_direction_preserves_remote_address_and_local_port() {
+        for direction in ["in", "out"] {
+            let event = pf_probe::pflog::Event {
+                timestamp_ns: 1_000_000,
+                action: "block",
+                reason: 0,
+                interface: "en0".into(),
+                ruleset: "test".into(),
+                rule: 7,
+                subrule: 0,
+                direction,
+                family: 4,
+                protocol: "tcp",
+                source_ip: if direction == "in" {
+                    "192.0.2.20"
+                } else {
+                    "192.0.2.10"
+                }
+                .into(),
+                destination_ip: if direction == "in" {
+                    "192.0.2.10"
+                } else {
+                    "192.0.2.20"
+                }
+                .into(),
+                source_port: if direction == "in" { 42000 } else { 22 },
+                destination_port: if direction == "in" { 22 } else { 42000 },
+            };
+            let record = access_record(&event, 0);
+            assert_eq!(record.source, "192.0.2.20");
+            assert_eq!(record.local, "192.0.2.10");
+            assert_eq!(record.port, 22);
+            assert_eq!(record.rule_label, "test #7 / 0");
+            assert_eq!(record.timestamp_ms, 1);
+        }
     }
 }

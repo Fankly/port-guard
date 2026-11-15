@@ -11,6 +11,7 @@
 - 提供明确标记的实验性 `DIOCKILLSTATES` 调用，用于具备管理员授权的实验机。
 - 解析 Darwin PFLOG 的真实 action、地址、端口和规则信息；拒绝把普通网卡抓包当成防火墙日志。
 - 从已存在的 pflog 接口读取元数据；支持离线 classic pcap 解码。
+- 浏览器与 Tauri 接通 PFLOG 元数据读取及 SQLite 存储，自动选择已有日志接口；显示缺少接口、读取权限、未解码与内核丢弃状态，按 7/14/30 天清理日志。每批读取 1 秒，轮询间隔与未配置 `log` 的规则不在统计范围内；不是后台常驻采集器。
 - 提供双端口 TCP 和单向 UDP 测试工具。
 - 提供 Tauri 2 桌面壳：React 界面通过受限 IPC 读写本机 SQLite，并由 Rust 侧复用规则校验；浏览器预览仍可独立运行。
 - 在“端口规则 → 电脑原有规则”中，根据后端运行系统自动读取原有防火墙规则，按允许、阻止、地址转换/端口转发、规则入口和其他配置分类，支持搜索、来源筛选和分页。
@@ -28,6 +29,8 @@ cd ui
 npm install
 npm run dev    # 同时启动界面 :1420 与本机 API :1421
 ```
+
+若提示端口已占用，可直接使用已启动的界面 `http://127.0.0.1:1420`，或在原终端按 Ctrl+C 停止服务后重启。需要同时运行另一实例时，在 `ui/` 中执行 `npm run dev -- --port 1423 --ui-port 1424`，打开 `http://127.0.0.1:1424`；API 代理自动使用指定端口。
 
 也可先运行 `npm --prefix ui run build`，再运行 `python3 tools/web.py`，打开 `http://127.0.0.1:1422/#/rules`。两种浏览器运行方式均读取运行后端的电脑，而非浏览器所在设备。
 
@@ -81,7 +84,7 @@ python3 tools/desktop.py build --no-bundle
 普通环境可直接执行：
 
 ```sh
-cargo test
+cargo test --workspace
 cargo build
 python3 -m unittest discover -s tests -v
 ```
@@ -173,5 +176,9 @@ python3 tools/traffic_lab.py observe --host MAC_LAN_IP --seconds 120
 - `src-tauri/`：Tauri 2 桌面壳、IPC 命令与 SQLite 存储。
 - `ui/`：桌面界面（React + Vite + Tailwind CSS + Radix UI）；`ui/src/bridge.ts` 是浏览器预览与 Tauri IPC 的切换层。
 - `tests/`：CLI、合成日志与测试工具回环验证。
+- `crates/port-guard-events/`：访问事件模型、聚合、扫描识别、保留与查询 SQL（纯 Rust，可单测）。
+- `crates/port-guard-ipc/`：帧格式、协议类型与授权规则。
+- `crates/port-guard-store/`：事件库的 SQLite 适配层（迁移、批量写入、查询、保留）。
+- `crates/port-guard-service/`：特权后台服务（规则挂载、采集、本机 IPC）；`--dev` 可无特权运行。
 - `tools/`：构建入口、桌面端入口、双机测试工具、只读管理员诊断脚本。
-- `docs/`：需求规格、技术选型、界面设计及验收记录。
+- `docs/`：需求规格、技术选型、界面设计及验收记录；访问日志、扫描识别与双平台常驻采集的落地设计见 [`docs/访问日志与扫描告警-实现方案.md`](docs/访问日志与扫描告警-实现方案.md)。

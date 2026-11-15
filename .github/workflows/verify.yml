@@ -1,0 +1,64 @@
+name: verify
+
+on:
+  push:
+    branches: [master, main]
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  # The event core is platform-free, so it is linted and tested on Linux as well
+  # as on macOS and Windows. This job is intentionally independent of the Tauri
+  # shell and the UI build: a formatting or clippy regression in the core should
+  # not be hidden behind a 10-minute WebView build.
+  events:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Format
+        run: cargo fmt -p port-guard-events -- --check
+
+      - name: Clippy
+        run: cargo clippy -p port-guard-events --all-targets -- -D warnings
+
+      - name: Tests
+        run: cargo test -p port-guard-events
+
+  # macOS keeps the native PF adapter compiled, which the Linux job cannot do.
+  macos:
+    runs-on: macos-latest
+    timeout-minutes: 30
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: |
+            package-lock.json
+            ui/package-lock.json
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - name: Install dependencies
+        run: |
+          npm ci
+          npm --prefix ui ci
+
+      - name: Build front-end
+        run: npm --prefix ui run build
+
+      - name: Rust tests
+        run: cargo test --workspace
+
+      - name: Python tests
+        run: python3 -m unittest discover -s tests
