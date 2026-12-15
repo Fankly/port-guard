@@ -48,6 +48,13 @@ enum Mode {
 
 fn run() -> Result<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.first().map(String::as_str) == Some("--install") {
+        let user = parse_install_args(&args[1..])?;
+        return install_service(user);
+    }
+    if args == ["--uninstall"] {
+        return uninstall_service();
+    }
     let mode = match args
         .iter()
         .map(String::as_str)
@@ -59,11 +66,11 @@ fn run() -> Result<()> {
         ["--check"] => Mode::Check,
         ["--help"] | ["-h"] => {
             println!(
-                "port-guard-service\n\n  --dev     以普通用户权限运行，独立数据目录，用于界面联调\n  --check   打印本机能力后退出\n  （无参数）以服务方式运行，需要管理员权限"
+                "port-guard-service\n\n  --dev               以普通用户权限运行，独立数据目录，用于界面联调\n  --check             打印本机能力后退出\n  --install [--user UID]  安装并启动系统后台服务（需要管理员权限，macOS）\n  --uninstall         停止并移除系统后台服务（需要管理员权限，macOS）\n  （无参数）          以服务方式运行，需要管理员权限"
             );
             return Ok(());
         }
-        other => bail!("未知参数: {other:?}；可用 --dev、--check、--help"),
+        other => bail!("未知参数: {other:?}；可用 --dev、--check、--install、--uninstall、--help"),
     };
 
     let platform: Arc<dyn port_guard_service::Platform> = if mode == Mode::Dev {
@@ -154,6 +161,144 @@ fn run() -> Result<()> {
     pipeline.shutdown();
     store.checkpoint()?;
     Ok(())
+}
+
+/// Parses `--user UID` after `--install`. The user id is the account that
+/// launched the installer; the service grants it admin rights in the store.
+fn parse_install_args(args: &[String]) -> Result<Option<String>> {
+    match args {
+        [] => Ok(None),
+        [flag, user] if flag == "--user" => {
+            let trimmed = user.trim();
+            if trimmed.is_empty() || trimmed.len() > 256 || trimmed.chars().any(char::is_control) {
+                bail!("--user 需要合法的用户标识");
+            }
+            Ok(Some(trimmed.to_owned()))
+        }
+        other => bail!("未知的安装参数: {other:?}"),
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn install_service(user: Option<String>) -> Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    use std::process::Command;
+
+    const DATA_DIR: &str = "/Library/Application Support/Port Guard";
+    const PLIST: &str = "/Library/LaunchDaemons/dev.portguard.service.plist";
+    const LABEL: &str = "dev.portguard.service";
+    // SAFETY: geteuid has no preconditions.
+    if unsafe { libc::geteuid() } != 0 {
+        bail!("--install 需要管理员权限");
+    }
+    let source = std::env::current_exe().context("无法确定当前程序路径")?;
+    let data_dir = PathBuf::from(DATA_DIR);
+    std::fs::create_dir_all(&data_dir)
+        .with_context(|| format!("无法创建数据目录 {}", data_dir.display()))?;
+    let target = data_dir.join("port-guard-service");
+    if source != target {
+        std::fs::copy(&source, &target).context("无法复制后台服务程序")?;
+    }
+    let mut permissions = std::fs::metadata(&target)?.permissions();
+    permissions.set_mode(0o755);
+    std::fs::set_permissions(&target, permissions)?;
+
+    let store = EventStore::open(data_dir.join("events.sqlite3"))?;
+    if let Some(user) = user.as_deref() {
+        let mut trusted = Vec::new();
+        if let Some(existing) = store.get_state("trusted_users")? {
+            trusted.extend(
+                existing
+                    .split(',')
+                    .filter(|entry| !entry.is_empty() && *entry != user)
+                    .map(str::to_owned),
+            );
+        }
+        trusted.push(user.to_owned());
+        store.set_state(
+            "trusted_users",
+            &trusted.join(","),
+            port_guard_service::pipeline::now_ms(),
+        )?;
+    }
+
+    let plist = format!(
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>Label</key><string>{LABEL}</string>
+    <key>ProgramArguments</key>
+    <array><string>{}</string></array>
+    <key>RunAtLoad</key><true/>
+    <key>KeepAlive</key><true/>
+    <key>ProcessType</key><string>Background</string>
+    <key>StandardOutPath</key><string>{}/service.log</string>
+    <key>StandardErrorPath</key><string>{}/service.err.log</string>
+</dict>
+</plist>
+"#,
+        target.display(),
+        data_dir.display(),
+        data_dir.display()
+    );
+    std::fs::write(PLIST, plist).with_context(|| format!("无法写入 {PLIST}"))?;
+    let _ = Command::new("/usr/sbin/chown")
+        .args(["root:wheel", PLIST])
+        .status();
+    let _ = Command::new("/bin/chmod").args(["644", PLIST]).status();
+
+    // Replace an older instance if one is loaded. Failure is expected when the
+    // service is not installed yet.
+    let _ = Command::new("/bin/launchctl")
+        .args(["bootout", &format!("system/{LABEL}")])
+        .status();
+    let status = Command::new("/bin/launchctl")
+        .args(["bootstrap", "system", PLIST])
+        .status()
+        .context("无法运行 launchctl")?;
+    if !status.success() {
+        bail!("launchctl bootstrap 失败，请检查 {PLIST}");
+    }
+    println!("后台服务已安装并启动（{LABEL}）");
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
+fn uninstall_service() -> Result<()> {
+    use std::process::Command;
+
+    const PLIST: &str = "/Library/LaunchDaemons/dev.portguard.service.plist";
+    const LABEL: &str = "dev.portguard.service";
+    // SAFETY: geteuid has no preconditions.
+    if unsafe { libc::geteuid() } != 0 {
+        bail!("--uninstall 需要管理员权限");
+    }
+    let _ = Command::new("/bin/launchctl")
+        .args(["bootout", &format!("system/{LABEL}")])
+        .status();
+    let _ = std::fs::remove_file(PLIST);
+    // Remove only the anchor this software owns; never flush global state.
+    let _ = Command::new("/sbin/pfctl")
+        .args(["-a", "dev.portguard", "-F", "all"])
+        .status();
+    let _ = std::fs::remove_file("/etc/pf.anchors/dev.portguard");
+    let target = PathBuf::from("/Library/Application Support/Port Guard/port-guard-service");
+    if target.exists() {
+        std::fs::remove_file(&target).context("无法移除后台服务程序")?;
+    }
+    println!("后台服务已停止并移除；事件数据库和日志保留在数据目录");
+    Ok(())
+}
+
+#[cfg(not(target_os = "macos"))]
+fn install_service(_user: Option<String>) -> Result<()> {
+    bail!("系统后台服务安装目前只支持 macOS；Windows 需要先完成 WFP 执行层和 Windows 服务注册")
+}
+
+#[cfg(not(target_os = "macos"))]
+fn uninstall_service() -> Result<()> {
+    bail!("系统后台服务卸载目前只支持 macOS")
 }
 
 fn locations(mode: Mode) -> Result<(PathBuf, PathBuf)> {

@@ -10,10 +10,11 @@
 //! result before the next one runs.
 
 use crate::collector::{Collector, CollectorCounters, CollectorHealth, ObservationScope, StopFlag};
-use crate::service::{Platform, PolicyRequest};
+use crate::service::{Platform, PolicyRequest, StateTarget};
 use anyhow::{Context, Result, bail, ensure};
 use port_guard_events::{AccessEvent, Origin, Protocol, valid_rule_id};
 use port_guard_ipc::{ApplyPlan, ApplyResult, PortStateOutcome, ServiceCapabilities};
+use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::Arc;
@@ -414,6 +415,92 @@ impl Platform for MacOsPlatform {
             .collect())
     }
 
+    /// Sends exact per-source state removal requests for sources that were
+    /// removed from the whitelist. Runs only inside the root service, after the
+    /// new blocking rules are mounted, and never falls back to a global flush.
+    fn clear_states(
+        &self,
+        policy: &PolicyRequest,
+        targets: &[StateTarget],
+    ) -> Result<Vec<PortStateOutcome>> {
+        if targets.is_empty() {
+            return Ok(Vec::new());
+        }
+        let interface = if policy.interface.is_empty() {
+            self.interface.clone()
+        } else {
+            policy.interface.clone()
+        };
+        let release = kernel_release()?;
+        let locals = local_addresses(&interface)?;
+        if locals.is_empty() {
+            bail!("接口 {interface} 上没有可用于状态清理的本机地址");
+        }
+        let mut grouped: std::collections::BTreeMap<u16, (u32, Vec<String>)> =
+            std::collections::BTreeMap::new();
+        for target in targets {
+            let protocol = match target.protocol {
+                Protocol::Tcp => pf_probe::policy::Protocol::Tcp,
+                Protocol::Udp => pf_probe::policy::Protocol::Udp,
+            };
+            let mut success = 0u32;
+            let mut errors: Vec<String> = Vec::new();
+            for local in locals
+                .iter()
+                .copied()
+                .filter(|local| local.is_ipv4() == target.source.is_ipv4())
+            {
+                let kill = pf_probe::native::KillTarget {
+                    source: target.source,
+                    local,
+                    port: target.port,
+                    protocol,
+                    interface: interface.clone(),
+                };
+                match kill.experiment(&release) {
+                    Ok(_) => success += 1,
+                    Err(error) => errors.push(error.to_string()),
+                }
+            }
+            let entry = grouped.entry(target.port).or_insert((0, Vec::new()));
+            entry.0 += success;
+            if errors.is_empty() && success == 0 {
+                entry.1.push("没有与来源地址同族的本机地址".into());
+            } else if !errors.is_empty() && entry.1.len() < 3 {
+                entry.1.push(errors.join("；"));
+            }
+        }
+        Ok(grouped
+            .into_iter()
+            .map(|(port, (success, errors))| {
+                let status = if success > 0 && errors.is_empty() {
+                    "ok"
+                } else if success > 0 {
+                    "partial"
+                } else {
+                    "failed"
+                };
+                let detail = if errors.is_empty() {
+                    format!(
+                        "已发送 {success} 组精确状态清理请求（来源地址已移出白名单；实际效果需以流量验证为准）"
+                    )
+                } else {
+                    format!(
+                        "成功 {success} 组，失败 {} 组：{}",
+                        errors.len(),
+                        errors.join("；")
+                    )
+                };
+                PortStateOutcome {
+                    port,
+                    removed: success,
+                    status: status.into(),
+                    detail,
+                }
+            })
+            .collect())
+    }
+
     fn start_collector(
         &self,
         ports: &[u16],
@@ -638,6 +725,55 @@ struct Output {
 }
 
 /// Runs a fixed program with fixed arguments. No shell, no interpolation.
+/// Kernel release string required by the experimental state-kill ABI guard.
+fn kernel_release() -> Result<String> {
+    let output = run("/usr/bin/uname", &["-r"])?;
+    ensure!(output.status.success(), "uname -r 执行失败");
+    let release = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    ensure!(!release.is_empty(), "无法读取内核版本");
+    Ok(release)
+}
+
+/// Local addresses assigned to the interface, read from `ifconfig`. IPv6
+/// link-local addresses are excluded because the native adapter rejects them
+/// until interface scope handling is proven.
+fn local_addresses(interface: &str) -> Result<Vec<IpAddr>> {
+    let output = run("/sbin/ifconfig", &[interface])?;
+    if !output.status.success() {
+        bail!(
+            "无法读取接口 {interface}：{}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        );
+    }
+    let text = String::from_utf8_lossy(&output.stdout);
+    Ok(parse_local_addresses(&text))
+}
+
+fn parse_local_addresses(text: &str) -> Vec<IpAddr> {
+    let mut addresses = Vec::new();
+    for line in text.lines() {
+        let mut parts = line.split_whitespace();
+        match parts.next() {
+            Some("inet") | Some("inet6") => {}
+            _ => continue,
+        }
+        let Some(token) = parts.next() else {
+            continue;
+        };
+        let token = token.split('%').next().unwrap_or(token);
+        let Ok(ip) = token.parse::<IpAddr>() else {
+            continue;
+        };
+        if matches!(ip, IpAddr::V6(v6) if v6.is_unicast_link_local()) {
+            continue;
+        }
+        if !addresses.contains(&ip) {
+            addresses.push(ip);
+        }
+    }
+    addresses
+}
+
 fn run(program: &str, args: &[&str]) -> Result<Output> {
     let mut child = Command::new(program)
         .args(args)
@@ -857,6 +993,18 @@ mod tests {
         assert_eq!(base.version(), same.version());
         assert_ne!(base.version(), different.version());
         assert_eq!(base.version().len(), 16);
+    }
+
+    #[test]
+    fn ifconfig_addresses_skip_link_local_and_keep_both_families() {
+        let text = "en0: flags=8863<UP,BROADCAST,SMART,RUNNING,SIMPLEX,MULTICAST> mtu 1500\n\tinet6 fe80::1%en0 prefixlen 64 secured scopeid 0x6\n\tinet 192.168.1.5 netmask 0xffffff00 broadcast 192.168.1.255\n\tinet6 2001:db8::10 prefixlen 64 autoconf secured\n";
+        assert_eq!(
+            parse_local_addresses(text),
+            vec![
+                "192.168.1.5".parse::<IpAddr>().unwrap(),
+                "2001:db8::10".parse::<IpAddr>().unwrap(),
+            ]
+        );
     }
 
     fn sample_event() -> pf_probe::pflog::Event {

@@ -4,9 +4,11 @@
 import argparse
 import hashlib
 import json
+import os
 from pathlib import Path
 import re
 import shutil
+import subprocess
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -22,6 +24,22 @@ PLATFORMS = {
     "x86_64-apple-darwin": ("macos-x64", "dmg", ".dmg"),
     "x86_64-pc-windows-msvc": ("windows-x64", "nsis", ".exe"),
 }
+CRATE_MANIFESTS = (
+    "Cargo.toml",
+    "src-tauri/Cargo.toml",
+    "crates/port-guard-events/Cargo.toml",
+    "crates/port-guard-ipc/Cargo.toml",
+    "crates/port-guard-store/Cargo.toml",
+    "crates/port-guard-service/Cargo.toml",
+)
+CRATE_NAMES = (
+    "pf-probe",
+    "port-guard-desktop",
+    "port-guard-events",
+    "port-guard-ipc",
+    "port-guard-store",
+    "port-guard-service",
+)
 
 
 def parse_tag(tag):
@@ -57,7 +75,7 @@ def prepare(root, version):
             data["packages"][""]["version"] = version
         updates[path] = json.dumps(data, indent=2, ensure_ascii=False) + "\n"
 
-    for relative in ("Cargo.toml", "src-tauri/Cargo.toml"):
+    for relative in CRATE_MANIFESTS:
         path = root / relative
         content, count = re.subn(
             r'(?ms)(^\[package\]\s*\n(?:(?!^\[).)*?^version\s*=\s*)"[^"]+"',
@@ -70,7 +88,7 @@ def prepare(root, version):
 
     lock = root / "Cargo.lock"
     content = lock.read_text(encoding="utf-8")
-    for name in ("pf-probe", "port-guard-desktop"):
+    for name in CRATE_NAMES:
         content, count = re.subn(
             rf'(?m)(^\[\[package\]\]\nname = "{name}"\nversion = )"[^"]+"',
             lambda match: match[1] + '"' + version + '"', content,
@@ -95,9 +113,66 @@ def collect(root, version, target):
     if len(installers) != 1 or installers[0].stat().st_size == 0:
         raise ValueError(f"Expected exactly one non-empty {extension} installer in {source}")
     output = root / "release-assets"
-    output.mkdir(exist_ok=True)
+    if not output.is_dir():
+        output.mkdir(exist_ok=True)
     destination = output / asset_name(version, target)
     shutil.copy2(installers[0], destination)
+    return destination
+
+
+def cargo_environment(root):
+    """Matches tools/dev.py: use a workspace-local toolchain when configured."""
+    env = os.environ.copy()
+    config_path = root / ".local-toolchain.json"
+    config = json.loads(config_path.read_text(encoding="utf-8")) if config_path.exists() else {}
+    toolchain_root = os.environ.get("PORT_GUARD_TOOLCHAIN", config.get("root"))
+    if toolchain_root:
+        toolchain_root = Path(toolchain_root)
+        candidates = sorted((toolchain_root / "rustup/toolchains").glob("stable-*"))
+        if len(candidates) != 1:
+            raise ValueError("Expected one stable local Rust toolchain")
+        env["CARGO_HOME"] = env.get("CARGO_HOME", str(toolchain_root / "cargo"))
+        env["RUSTUP_HOME"] = str(toolchain_root / "rustup")
+        env["RUSTUP_TOOLCHAIN"] = candidates[0].name
+        exe = ".exe" if os.name == "nt" else ""
+        env["RUSTC"] = str(candidates[0] / "bin" / f"rustc{exe}")
+        env["RUSTDOC"] = str(candidates[0] / "bin" / f"rustdoc{exe}")
+        env["PATH"] = str(candidates[0] / "bin") + os.pathsep + env.get("PATH", "")
+        cargo = str(candidates[0] / "bin/cargo")
+    else:
+        cargo = shutil.which("cargo")
+        if not cargo:
+            raise ValueError("Install Rust, or set PORT_GUARD_TOOLCHAIN to a local rustup directory")
+    if config.get("target_dir") and "CARGO_TARGET_DIR" not in env:
+        env["CARGO_TARGET_DIR"] = config["target_dir"]
+    return cargo, env
+
+
+def sidecar_path(root, target):
+    suffix = ".exe" if "windows" in target else ""
+    return root / "src-tauri" / "binaries" / f"port-guard-service-{target}{suffix}"
+
+
+def build_sidecar(root, target):
+    """Builds the privileged service for `target` and places it where Tauri's
+    `externalBin` expects the sidecar for that target triple."""
+    if target not in PLATFORMS:
+        raise ValueError(f"Unsupported sidecar target: {target}")
+    cargo, env = cargo_environment(root)
+    subprocess.run(
+        [cargo, "build", "--locked", "--release", "-p", "port-guard-service",
+         "--bin", "port-guard-service", "--target", target],
+        cwd=root, env=env, check=True,
+    )
+    target_dir = Path(env.get("CARGO_TARGET_DIR") or (root / "target"))
+    suffix = ".exe" if "windows" in target else ""
+    built = target_dir / target / "release" / f"port-guard-service{suffix}"
+    if not built.is_file() or built.stat().st_size == 0:
+        raise ValueError(f"Built sidecar is missing or empty: {built}")
+    destination = sidecar_path(root, target)
+    if not destination.parent.is_dir():
+        destination.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copy2(built, destination)
     return destination
 
 
@@ -129,6 +204,8 @@ def main():
     collector = commands.add_parser("collect")
     collector.add_argument("version")
     collector.add_argument("target", choices=PLATFORMS)
+    sidecar = commands.add_parser("sidecar")
+    sidecar.add_argument("target", choices=PLATFORMS)
     commands.add_parser("checksums").add_argument("version")
     args = parser.parse_args()
     if args.command == "metadata":
@@ -138,6 +215,8 @@ def main():
         prepare(ROOT, args.version)
     elif args.command == "collect":
         print(collect(ROOT, args.version, args.target))
+    elif args.command == "sidecar":
+        print(build_sidecar(ROOT, args.target))
     else:
         checksums(ROOT, args.version)
 

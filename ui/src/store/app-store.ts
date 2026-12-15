@@ -13,6 +13,12 @@ type AppState = PreviewState & {
   saveRule: (rule: Rule, mode: 'create' | 'edit') => void
   deleteRule: (rule: Rule) => void
   savePreferences: (preferences: Preferences) => void
+  recordOperation: (
+    action: string,
+    detail: string,
+    port?: number,
+    result?: '成功' | '失败',
+  ) => void
   reset: () => void
 }
 
@@ -20,6 +26,7 @@ function operation(
   action: string,
   detail: string,
   port?: number,
+  result: '成功' | '失败' = '成功',
 ): Operation {
   return {
     id: createId('op'),
@@ -27,7 +34,7 @@ function operation(
     action,
     detail,
     port,
-    result: '成功',
+    result,
   }
 }
 
@@ -36,8 +43,9 @@ function withOperation(
   action: string,
   detail: string,
   port?: number,
+  result: '成功' | '失败' = '成功',
 ): Operation[] {
-  return [operation(action, detail, port), ...operations].slice(0, 100)
+  return [operation(action, detail, port, result), ...operations].slice(0, 100)
 }
 
 const initial = emptyState()
@@ -113,6 +121,11 @@ export const useAppStore = create<AppState>(set => ({
         '更新设置',
         `网络接口 ${preferences.interface} · 日志接口 ${preferences.logInterface} · 保留 ${preferences.retention} 天`,
       ),
+    })),
+
+  recordOperation: (action, detail, port, result = '成功') =>
+    set(state => ({
+      operations: withOperation(state.operations, action, detail, port, result),
     })),
 
   reset: () => {

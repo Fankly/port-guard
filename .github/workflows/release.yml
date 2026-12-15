@@ -125,6 +125,9 @@ jobs:
       - name: Set application and installer version
         run: python tools/release.py prepare "$RELEASE_VERSION"
 
+      - name: Build background service sidecar
+        run: python tools/release.py sidecar "$BUILD_TARGET"
+
       - name: Test Rust workspace
         run: cargo test --workspace --locked --target "$BUILD_TARGET"
 

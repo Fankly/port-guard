@@ -31,7 +31,7 @@ class ReleaseTests(unittest.TestCase):
             paths = (
                 "package.json", "package-lock.json", "ui/package.json",
                 "ui/package-lock.json", "src-tauri/tauri.conf.json",
-                "Cargo.toml", "src-tauri/Cargo.toml", "Cargo.lock",
+                *release.CRATE_MANIFESTS, "Cargo.lock",
             )
             for relative in paths:
                 target = root / relative
@@ -44,14 +44,31 @@ class ReleaseTests(unittest.TestCase):
                 self.assertEqual(data["version"], "1.2.3-beta.1")
                 if relative.endswith("package-lock.json"):
                     self.assertEqual(data["packages"][""]["version"], "1.2.3-beta.1")
-            for relative in paths[5:7]:
+            for relative in release.CRATE_MANIFESTS:
                 self.assertIn('version = "1.2.3-beta.1"', (root / relative).read_text(encoding="utf-8"))
             updated_lock = (root / "Cargo.lock").read_text(encoding="utf-8")
-            self.assertEqual(updated_lock.count('version = "1.2.3-beta.1"'), 2)
-            # Reverting the two application versions reproduces the original
+            self.assertEqual(updated_lock.count('version = "1.2.3-beta.1"'), len(release.CRATE_NAMES))
+            # Reverting the application versions reproduces the original
             # lockfile: dependency versions and checksums must stay untouched.
             previous = json.loads((ROOT / "package.json").read_text(encoding="utf-8"))["version"]
             self.assertEqual(updated_lock.replace('version = "1.2.3-beta.1"', f'version = "{previous}"'), original_lock)
+
+    def test_sidecar_paths_match_tauri_external_bin_naming(self):
+        root = Path("/tmp/project")
+        self.assertEqual(
+            release.sidecar_path(root, "aarch64-apple-darwin").name,
+            "port-guard-service-aarch64-apple-darwin",
+        )
+        self.assertEqual(
+            release.sidecar_path(root, "x86_64-pc-windows-msvc").name,
+            "port-guard-service-x86_64-pc-windows-msvc.exe",
+        )
+        self.assertEqual(
+            release.sidecar_path(root, "x86_64-pc-windows-msvc").parent,
+            root / "src-tauri/binaries",
+        )
+        with self.assertRaises(ValueError):
+            release.build_sidecar(root, "riscv64-unknown-linux-gnu")
 
     def test_collect_requires_installer_and_checksums_require_every_platform(self):
         with tempfile.TemporaryDirectory() as directory:

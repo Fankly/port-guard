@@ -40,12 +40,12 @@ pub struct Listener {
     #[cfg(unix)]
     path: std::path::PathBuf,
     #[cfg(windows)]
-    inner: (),
+    _private: (),
 }
 
 impl Listener {
     /// Binds the platform endpoint. `path` is the socket path on macOS and is
-    /// unused on Windows, where the pipe name is fixed.
+    /// ignored on Windows, where the pipe name is fixed.
     pub fn bind(path: &std::path::Path) -> Result<Self> {
         #[cfg(unix)]
         {
@@ -74,7 +74,7 @@ impl Listener {
         #[cfg(windows)]
         {
             let _ = path;
-            anyhow::bail!("Windows 命名管道传输尚未在此构建中启用（见实现方案 §8.1）")
+            Ok(Self { _private: () })
         }
     }
 
@@ -91,8 +91,28 @@ impl Listener {
         }
         #[cfg(windows)]
         {
-            let _ = &self.inner;
-            anyhow::bail!("Windows 命名管道传输尚未在此构建中启用")
+            let handle = windows_pipe::create_instance()?;
+            // Wait for a client to connect to this fresh instance.
+            let connected = unsafe {
+                windows_sys::Win32::System::Pipes::ConnectNamedPipe(
+                    windows_pipe::raw(&handle),
+                    std::ptr::null_mut(),
+                )
+            };
+            if connected == 0 {
+                let error = unsafe { windows_sys::Win32::Foundation::GetLastError() };
+                if error != windows_sys::Win32::Foundation::ERROR_PIPE_CONNECTED {
+                    anyhow::bail!("ConnectNamedPipe 失败：Windows 错误 {error}");
+                }
+            }
+            let peer = windows_pipe::peer_credentials(windows_pipe::raw(&handle));
+            Ok(Some(Connection {
+                stream: Stream::Pipe {
+                    handle,
+                    timeout: std::sync::Mutex::new(None),
+                },
+                peer,
+            }))
         }
     }
 }
@@ -112,7 +132,12 @@ pub enum Stream {
 }
 
 #[cfg(windows)]
-pub enum Stream {}
+pub enum Stream {
+    Pipe {
+        handle: std::os::windows::io::OwnedHandle,
+        timeout: std::sync::Mutex<Option<std::time::Duration>>,
+    },
+}
 
 #[cfg(unix)]
 impl Read for Stream {
@@ -140,18 +165,95 @@ impl Write for Stream {
 
 #[cfg(windows)]
 impl Read for Stream {
-    fn read(&mut self, _buf: &mut [u8]) -> io::Result<usize> {
-        Err(io::Error::other("Windows 管道尚未启用"))
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        use std::os::windows::io::AsRawHandle;
+        use windows_sys::Win32::Storage::FileSystem::ReadFile;
+
+        let Self::Pipe { handle, timeout } = self;
+        let timeout = *timeout
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(limit) = timeout {
+            // Synchronous named pipes have no read timeout. Poll with
+            // PeekNamedPipe so a stalled client is still evicted.
+            let deadline = std::time::Instant::now() + limit;
+            loop {
+                let mut available: u32 = 0;
+                let ok = unsafe {
+                    windows_sys::Win32::System::Pipes::PeekNamedPipe(
+                        handle.as_raw_handle().cast(),
+                        std::ptr::null_mut(),
+                        0,
+                        std::ptr::null_mut(),
+                        &mut available,
+                        std::ptr::null_mut(),
+                    )
+                };
+                if ok == 0 {
+                    let error = unsafe { windows_sys::Win32::Foundation::GetLastError() };
+                    return Err(io::Error::from_raw_os_error(error as i32));
+                }
+                if available > 0 {
+                    break;
+                }
+                if std::time::Instant::now() >= deadline {
+                    return Err(io::Error::new(io::ErrorKind::TimedOut, "pipe idle timeout"));
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+        }
+        let mut read: u32 = 0;
+        let ok = unsafe {
+            ReadFile(
+                handle.as_raw_handle().cast(),
+                buf.as_mut_ptr(),
+                buf.len().min(u32::MAX as usize) as u32,
+                &mut read,
+                std::ptr::null_mut(),
+            )
+        };
+        if ok == 0 {
+            let error = unsafe { windows_sys::Win32::Foundation::GetLastError() };
+            return Err(io::Error::from_raw_os_error(error as i32));
+        }
+        Ok(read as usize)
     }
 }
 
 #[cfg(windows)]
 impl Write for Stream {
-    fn write(&mut self, _buf: &[u8]) -> io::Result<usize> {
-        Err(io::Error::other("Windows 管道尚未启用"))
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        use std::os::windows::io::AsRawHandle;
+        use windows_sys::Win32::Storage::FileSystem::WriteFile;
+
+        let Self::Pipe { handle, .. } = self;
+        let mut written: u32 = 0;
+        let ok = unsafe {
+            WriteFile(
+                handle.as_raw_handle().cast(),
+                buf.as_ptr(),
+                buf.len().min(u32::MAX as usize) as u32,
+                &mut written,
+                std::ptr::null_mut(),
+            )
+        };
+        if ok == 0 {
+            let error = unsafe { windows_sys::Win32::Foundation::GetLastError() };
+            return Err(io::Error::from_raw_os_error(error as i32));
+        }
+        Ok(written as usize)
     }
 
     fn flush(&mut self) -> io::Result<()> {
+        use std::os::windows::io::AsRawHandle;
+        use windows_sys::Win32::Storage::FileSystem::FlushFileBuffers;
+
+        let Self::Pipe { handle, .. } = self;
+        let ok = unsafe { FlushFileBuffers(handle.as_raw_handle().cast()) };
+        if ok == 0 {
+            let error = unsafe { windows_sys::Win32::Foundation::GetLastError() };
+            return Err(io::Error::from_raw_os_error(error as i32));
+        }
         Ok(())
     }
 }
@@ -168,8 +270,174 @@ impl Stream {
 
 #[cfg(windows)]
 impl Stream {
-    fn set_read_timeout(&self, _timeout: Option<std::time::Duration>) -> Result<()> {
+    fn set_read_timeout(&self, timeout: Option<std::time::Duration>) -> Result<()> {
+        let Self::Pipe { timeout: slot, .. } = self;
+        *slot
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = timeout;
         Ok(())
+    }
+}
+
+/// Windows named-pipe server side: a permissive DACL (authorization happens in
+/// the service based on the client's token) and peer credentials extracted by
+/// impersonating the pipe client.
+#[cfg(windows)]
+mod windows_pipe {
+    use super::*;
+    use port_guard_ipc::PeerIdentity;
+    use std::ffi::c_void;
+    use std::os::windows::io::{FromRawHandle, OwnedHandle, RawHandle};
+    use windows_sys::Win32::Foundation::{GetLastError, LocalFree};
+    use windows_sys::Win32::Security::Authorization::{
+        ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW,
+        SDDL_REVISION_1,
+    };
+    use windows_sys::Win32::Security::{
+        CheckTokenMembership, CreateWellKnownSid, GetTokenInformation, RevertToSelf, TokenUser,
+        WinBuiltinAdministratorsSid, PSID, SECURITY_ATTRIBUTES, SECURITY_MAX_SID_SIZE, TOKEN_QUERY,
+        TOKEN_USER,
+    };
+    use windows_sys::Win32::Storage::FileSystem::PIPE_ACCESS_DUPLEX;
+    use windows_sys::Win32::System::Pipes::{
+        CreateNamedPipeW, ImpersonateNamedPipeClient, PIPE_READMODE_BYTE, PIPE_TYPE_BYTE,
+        PIPE_UNLIMITED_INSTANCES, PIPE_WAIT,
+    };
+    use windows_sys::Win32::System::Threading::{GetCurrentThread, OpenThreadToken};
+
+    pub const PIPE_NAME: &str = r"\\.\pipe\port-guard-service";
+
+    fn wide(value: &str) -> Vec<u16> {
+        value.encode_utf16().chain(std::iter::once(0)).collect()
+    }
+
+    pub fn raw(handle: &OwnedHandle) -> windows_sys::Win32::Foundation::HANDLE {
+        use std::os::windows::io::AsRawHandle;
+        handle.as_raw_handle().cast()
+    }
+
+    pub fn create_instance() -> Result<OwnedHandle> {
+        // Reachable by local users on purpose; `port_guard_ipc::role` decides
+        // what each authenticated caller may do.
+        let sddl = wide("D:(A;;GA;;;WD)");
+        let mut descriptor: *mut c_void = std::ptr::null_mut();
+        let converted = unsafe {
+            ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                sddl.as_ptr(),
+                SDDL_REVISION_1,
+                &mut descriptor,
+                std::ptr::null_mut(),
+            )
+        };
+        if converted == 0 || descriptor.is_null() {
+            anyhow::bail!("无法创建命名管道安全描述符");
+        }
+        let attributes = SECURITY_ATTRIBUTES {
+            nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
+            lpSecurityDescriptor: descriptor,
+            bInheritHandle: 0,
+        };
+        let name = wide(PIPE_NAME);
+        let handle = unsafe {
+            CreateNamedPipeW(
+                name.as_ptr(),
+                PIPE_ACCESS_DUPLEX,
+                PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT,
+                PIPE_UNLIMITED_INSTANCES,
+                64 * 1024,
+                64 * 1024,
+                0,
+                &attributes,
+            )
+        };
+        unsafe { LocalFree(descriptor) };
+        if handle.is_null() || handle == windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE {
+            anyhow::bail!("CreateNamedPipeW 失败：Windows 错误 {}", unsafe { GetLastError() });
+        }
+        Ok(unsafe { OwnedHandle::from_raw_handle(handle as RawHandle) })
+    }
+
+    pub fn peer_credentials(handle: windows_sys::Win32::Foundation::HANDLE) -> PeerIdentity {
+        unsafe {
+            if ImpersonateNamedPipeClient(handle) == 0 {
+                return PeerIdentity::default();
+            }
+            let identity = read_impersonated_identity();
+            RevertToSelf();
+            identity
+        }
+    }
+
+    unsafe fn read_impersonated_identity() -> PeerIdentity {
+        let mut token: windows_sys::Win32::Foundation::HANDLE = std::ptr::null_mut();
+        if unsafe { OpenThreadToken(GetCurrentThread(), TOKEN_QUERY, 1, &mut token) } == 0 {
+            return PeerIdentity::default();
+        }
+        let identity = unsafe { identity_from_token(token) };
+        unsafe { windows_sys::Win32::Foundation::CloseHandle(token) };
+        identity
+    }
+
+    unsafe fn identity_from_token(token: windows_sys::Win32::Foundation::HANDLE) -> PeerIdentity {
+        let mut needed: u32 = 0;
+        unsafe {
+            GetTokenInformation(
+                token,
+                TokenUser,
+                std::ptr::null_mut(),
+                0,
+                &mut needed,
+            )
+        };
+        if needed == 0 {
+            return PeerIdentity::default();
+        }
+        let mut buffer = vec![0u8; needed as usize];
+        let ok = unsafe {
+            GetTokenInformation(
+                token,
+                TokenUser,
+                buffer.as_mut_ptr().cast(),
+                needed,
+                &mut needed,
+            )
+        };
+        if ok == 0 {
+            return PeerIdentity::default();
+        }
+        let user = unsafe { &*(buffer.as_ptr() as *const TOKEN_USER) };
+        let mut string_sid: *mut u16 = std::ptr::null_mut();
+        if unsafe { ConvertSidToStringSidW(user.User.Sid, &mut string_sid) } == 0
+            || string_sid.is_null()
+        {
+            return PeerIdentity::default();
+        }
+        let mut length = 0usize;
+        while unsafe { *string_sid.add(length) } != 0 {
+            length += 1;
+        }
+        let sid = String::from_utf16_lossy(unsafe { std::slice::from_raw_parts(string_sid, length) });
+        unsafe { LocalFree(string_sid.cast()) };
+
+        let privileged = sid == "S-1-5-18";
+        let mut admin_sid = [0u8; SECURITY_MAX_SID_SIZE as usize];
+        let mut admin_sid_size = admin_sid.len() as u32;
+        let mut is_admin: windows_sys::core::BOOL = 0;
+        let admin_group = unsafe {
+            CreateWellKnownSid(
+                WinBuiltinAdministratorsSid,
+                std::ptr::null_mut(),
+                admin_sid.as_mut_ptr().cast::<c_void>() as PSID,
+                &mut admin_sid_size,
+            ) != 0
+                && CheckTokenMembership(
+                    token,
+                    admin_sid.as_mut_ptr().cast::<c_void>() as PSID,
+                    &mut is_admin,
+                ) != 0
+                && is_admin != 0
+        };
+        PeerIdentity::windows(&sid, privileged, admin_group)
     }
 }
 
@@ -218,7 +486,7 @@ fn peer_credentials(_stream: &std::os::unix::net::UnixStream) -> PeerIdentity {
     PeerIdentity::default()
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
 

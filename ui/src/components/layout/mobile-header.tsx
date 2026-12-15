@@ -5,10 +5,12 @@ export function MobileHeader({
   desktop,
   activeCount,
   storageError,
+  executionStatus,
 }: {
   desktop: boolean
   activeCount: number
   storageError: boolean
+  executionStatus?: string
 }) {
   return (
     <header className="sticky top-0 z-30 flex h-16 items-center gap-3 border-b-4 border-ink bg-paper px-4 lg:hidden">
@@ -26,7 +28,7 @@ export function MobileHeader({
       </div>
       <span className="hidden min-[420px]:flex items-center gap-1.5 font-mono text-[11px] font-bold uppercase tracking-[0.08em]">
         <span className="size-2 border border-ink bg-hot-pink" />
-        {activeCount > 0 ? '白名单待应用' : '执行待接入'}
+        {executionStatus ?? (activeCount > 0 ? '白名单待应用' : '执行待接入')}
       </span>
       <PreviewChip />
     </header>

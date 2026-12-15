@@ -5,12 +5,13 @@ import { Toaster, toast } from 'sonner'
 import { emptyState } from './data'
 import { useQueryClient } from '@tanstack/react-query'
 import type { Preferences, Rule } from './data'
-import { saveDesktopState, resetDesktopState } from './bridge'
+import { saveDesktopState, resetDesktopState, sendNotification } from './bridge'
 import { useBootstrap } from './hooks/use-bootstrap'
 import { useReturnFocus } from './hooks/use-return-focus'
 import { useRoute } from './hooks/use-route'
 import { useSystemRules } from './hooks/use-system-rules'
 import { useAccessLogs } from './hooks/use-access-logs'
+import { useServiceOverview } from './hooks/use-service'
 import { detectPlatform } from './lib/platform'
 import { useAppStore, stateAfterDeletingRule } from './store/app-store'
 import { Sidebar } from './components/layout/sidebar'
@@ -35,6 +36,10 @@ export default function App() {
   const { desktop, status, info, retry, retrying } = useBootstrap()
   const systemRules = useSystemRules(status === 'ready')
   const logs = useAccessLogs(status === 'ready')
+  const overview = useServiceOverview(status === 'ready')
+  const serviceStatus = overview.data?.status ?? null
+  const serviceAvailable = overview.data?.available === true
+  const serviceMounted = serviceAvailable && serviceStatus?.policyMounted === true
   const queryClient = useQueryClient()
   const systemReadStatus = status !== 'ready' ? '等待后端' : systemRules.isPending ? '读取中' : systemRules.isError ? '读取失败' : systemRules.data?.sources.some(source => source.status !== 'ok') ? '部分读取' : '已读取'
   const platform = detectPlatform(info?.platform)
@@ -95,6 +100,59 @@ export default function App() {
   const blockedEvents = logs.events.filter(
     event => event.result === 'block',
   ).length
+
+  // In-app notifications: system notifications are not wired yet, so these
+  // surface as toasts while the window is open.
+  const notifiedBlocks = useRef<Set<string> | null>(null)
+  const notifiedMode = useRef<string | null>(null)
+  const notifiedGap = useRef<string | null>(null)
+  useEffect(() => {
+    if (status !== 'ready') return
+    const blocked = logs.events.filter(event => event.result === 'block')
+    const ids = new Set(blocked.map(event => event.id))
+    if (notifiedBlocks.current === null || notifiedMode.current !== logs.mode) {
+      notifiedBlocks.current = ids
+      notifiedMode.current = logs.mode
+      return
+    }
+    const fresh = blocked.filter(event => !notifiedBlocks.current?.has(event.id))
+    notifiedBlocks.current = ids
+    if (preferences.notifyBlocked && fresh.length > 0) {
+      const total = fresh.reduce((sum, event) => sum + event.count, 0)
+      const message = `新增 ${fresh.length} 条拦截记录，共 ${total} 次访问`
+      toast.warning(message)
+      void sendNotification('Port Guard · 拦截提醒', message)
+    }
+  }, [logs.events, logs.mode, preferences.notifyBlocked, status])
+
+  useEffect(() => {
+    if (status !== 'ready' || !preferences.notifyLogGap || !serviceStatus) return
+    const issue =
+      serviceStatus.openGaps > 0
+        ? `gap-${serviceStatus.openGaps}`
+        : serviceStatus.policyMounted && serviceStatus.collectorState !== 'running'
+          ? `collector-${serviceStatus.collectorState}`
+          : null
+    if (!issue) {
+      notifiedGap.current = null
+      return
+    }
+    if (notifiedGap.current === issue) return
+    notifiedGap.current = issue
+    const message =
+      serviceStatus.openGaps > 0
+        ? `访问日志存在 ${serviceStatus.openGaps} 个未闭合缺口`
+        : `日志采集未运行：${serviceStatus.collectorMessage}`
+    toast.warning(message)
+    void sendNotification('Port Guard · 日志提醒', message)
+  }, [serviceStatus, preferences.notifyLogGap, status])
+
+  const executionStatus = serviceMounted ? '已挂载' : serviceAvailable ? '未挂载' : '待接入'
+  const executionNote = serviceMounted
+    ? `${activeCount} 条白名单规则已挂载到系统防火墙。`
+    : serviceAvailable
+      ? `后台服务已连接，${activeCount} 条启用配置待应用。`
+      : undefined
 
   function handleToggle(rule: Rule) {
     const willEnable = !rule.enabled
@@ -179,6 +237,8 @@ export default function App() {
           platform={platform}
           systemReadStatus={systemReadStatus}
           systemRuleCount={systemRules.data?.rules.length ?? 0}
+          executionStatus={executionStatus}
+          executionNote={executionNote}
           onNavigate={navigate}
         />
 
@@ -187,6 +247,7 @@ export default function App() {
             desktop={desktop}
             activeCount={activeCount}
             storageError={status === 'error'}
+            executionStatus={executionStatus === '已挂载' ? '白名单已生效' : executionStatus === '未挂载' ? '白名单待应用' : undefined}
           />
 
           <MarqueeBar platform={platform} />
@@ -303,7 +364,7 @@ export default function App() {
         {deleteTarget && (
           <ConfirmDialog
             title={`删除「${deleteTarget.name}」？`}
-            description={`删除端口 ${deleteTarget.port} 的应用白名单配置。当前配置尚未应用到系统防火墙，电脑原有规则会保留。`}
+            description={`删除端口 ${deleteTarget.port} 的应用白名单配置。已写入系统防火墙的规则不会自动更新，需要在端口规则页重新应用；电脑原有规则会保留。`}
             confirmLabel="删除规则"
             danger
             busy={deletePending}

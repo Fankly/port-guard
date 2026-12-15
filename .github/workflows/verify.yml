@@ -57,6 +57,9 @@ jobs:
       - name: Build front-end
         run: npm --prefix ui run build
 
+      - name: Build background service sidecar
+        run: python3 tools/release.py sidecar "$(rustc -vV | sed -n 's/^host: //p')"
+
       - name: Rust tests
         run: cargo test --workspace
 

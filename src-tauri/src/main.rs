@@ -26,6 +26,16 @@ fn main() {
             commands::app_info,
             commands::read_system_rules,
             commands::read_access_logs,
+            commands::service_overview,
+            commands::plan_apply_rules,
+            commands::apply_rules,
+            commands::clear_rules,
+            commands::query_service_events,
+            commands::query_service_alerts,
+            commands::ack_service_alerts,
+            commands::install_service,
+            commands::uninstall_service,
+            commands::send_notification,
         ])
         .run(tauri::generate_context!())
         .expect("error while running Port Guard");

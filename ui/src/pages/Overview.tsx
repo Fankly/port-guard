@@ -13,6 +13,7 @@ import { platformCopy } from '../lib/platform'
 import { cn } from '../lib/utils'
 import { formatNumber, protocolLabel, shortTime } from '../data'
 import { useAccessLogs } from '../hooks/use-access-logs'
+import { useServiceOverview } from '../hooks/use-service'
 import type { Rule } from '../data'
 import { lazy, Suspense } from 'react'
 import type { ReactNode } from 'react'
@@ -72,6 +73,10 @@ export default function Overview({
 }: Props) {
   const engineName = platformCopy(platform).engineName
   const logs = useAccessLogs()
+  const overview = useServiceOverview()
+  const serviceAvailable = overview.data?.available === true
+  const serviceStatus = overview.data?.status ?? null
+  const mounted = serviceAvailable && serviceStatus?.policyMounted === true
   const accessEvents = logs.events
   const rules = useAppStore(state => state.rules)
   const operations = useAppStore(state => state.operations)
@@ -145,18 +150,25 @@ export default function Overview({
         <div className="grid gap-8 p-5 sm:p-7 lg:grid-cols-[1.35fr_0.9fr] lg:items-end lg:gap-10">
           <div className="min-w-0">
             <span className="inline-flex flex-wrap items-center gap-2 border-2 border-paper bg-ink px-2.5 py-1 font-mono text-[11px] font-bold uppercase tracking-[0.12em] text-paper">
-              {hasActiveRules ? <LiveDot /> : <span className="size-2 border-2 border-paper bg-hot-pink" />}
-              系统过滤层未接入
+              {mounted ? <LiveDot /> : <span className="size-2 border-2 border-paper bg-hot-pink" />}
+              {mounted ? '系统防火墙已挂载' : serviceAvailable ? '后台服务已连接 · 规则未挂载' : '系统过滤层未接入'}
               <span className="h-3 w-0.5 bg-paper" aria-hidden="true" />
               {engineName} ENGINE / LOCAL
             </span>
 
             <h2 className="mt-5 max-w-[720px] font-sans text-[32px] font-black leading-[0.95] tracking-[-0.02em] sm:text-[48px] lg:text-[64px]">
               {hasActiveRules ? (
-                <>
-                  <span className="block">规则已保存到本机，</span>
-                  <span className="block">等待接入系统防火墙。</span>
-                </>
+                mounted ? (
+                  <>
+                    <span className="block">规则已写入系统防火墙，</span>
+                    <span className="block">白名单外的访问将被拦截。</span>
+                  </>
+                ) : (
+                  <>
+                    <span className="block">规则已保存到本机，</span>
+                    <span className="block">等待应用到系统防火墙。</span>
+                  </>
+                )
               ) : (
                 <>
                   <span className="block">还没有启用的配置，</span>
@@ -166,7 +178,13 @@ export default function Overview({
             </h2>
 
             <p className="mt-4 max-w-[560px] font-mono text-[12px] leading-[1.7] text-paper">
-              已启用 {activeRules.length} 条应用配置，尚未写入系统防火墙。日志状态：{logs.statusLabel}。
+              已启用 {activeRules.length} 条应用配置，
+              {mounted
+                ? `已挂载版本 ${serviceStatus?.policyVersion ?? '—'}，采集状态 ${serviceStatus?.collectorState ?? '—'}。`
+                : serviceAvailable
+                  ? '尚未写入系统防火墙，请在“端口规则”中预览并应用。'
+                  : '后台服务未运行，尚未写入系统防火墙。'}
+              日志状态：{logs.statusLabel}。
             </p>
 
             <div className="mt-6 flex flex-wrap gap-3">

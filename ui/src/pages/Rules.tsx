@@ -12,6 +12,7 @@ import {
   Trash2,
 } from 'lucide-react'
 import { useMemo, useState } from 'react'
+import { ApplyPanel } from '../components/rules/apply-panel'
 import { SystemRules } from '../components/rules/system-rules'
 import { protocolLabel } from '../data'
 import type { Rule } from '../data'
@@ -100,6 +101,8 @@ export default function Rules({ onNew, onEdit, onDelete, onToggle }: Props) {
       </div>
 
       {view === 'system' ? <SystemRules /> : <>
+
+      <ApplyPanel />
 
       <Card className="mb-6 grid grid-cols-2 border-2 shadow-[8px_8px_0_0_#000] lg:grid-cols-[1.2fr_1fr_1fr_1fr]">
         <div className="flex items-center gap-3 border-b-2 border-r-2 border-ink bg-acid-lime px-4 py-4 lg:border-b-0">
@@ -315,7 +318,7 @@ export default function Rules({ onNew, onEdit, onDelete, onToggle }: Props) {
         <footer className="flex flex-wrap items-center justify-between gap-2 border-t-2 border-ink bg-slab px-4 py-3 font-mono text-[11px] sm:px-5">
           <span className="flex items-center gap-1.5 font-bold">
             <ShieldCheck className="size-3.5 shrink-0" strokeWidth={2.6} />
-            当前保存应用白名单配置；系统防火墙执行层尚未接入。
+            此处保存应用白名单配置；需在上方“系统防火墙执行”中预览并应用后才会写入系统防火墙。
           </span>
           <span className="border border-ink bg-paper px-1.5 py-px font-bold">
             {filtered.length} / {rules.length} 条规则

@@ -13,7 +13,7 @@ git push origin v0.1.0-beta.1
 
 正式版本标签使用 `v0.1.0`、`v0.2.0` 等格式；`-beta.1`、`-rc.1` 等标签自动标记为 GitHub Pre-release。只有已提交且属于标签的代码会进入安装包，未提交的本地修改不会发布。
 
-版本由标签决定，CI 在临时构建目录中同步 Tauri 配置、Rust 包版本及 npm 清单和锁文件，不自动提交版本变更。依赖保持锁定，安装包版本和设置页版本一致。
+版本由标签决定，CI 在临时构建目录中同步 Tauri 配置、Rust 包版本及 npm 清单和锁文件，不自动提交版本变更。依赖保持锁定，安装包版本和设置页版本一致。每个平台构建安装包前会执行 `python tools/release.py sidecar <target>`，把 `port-guard-service` 构建为 Tauri `externalBin` sidecar；缺少该步骤 `tauri build` 会失败。
 
 ## 验证与重试
 

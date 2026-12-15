@@ -1,6 +1,6 @@
 # port-guard
 
-跨 Windows/macOS 的本机端口白名单工具。目前完成的是 **Mac PF 命令行技术原型 + Tauri 2 桌面预览壳**，还不是桌面安装版。
+跨 Windows/macOS 的本机端口白名单工具。当前处于**预览阶段**：macOS 已接通桌面界面 ↔ 后台服务 ↔ PF 规则挂载 / pflog 持续采集 / 事件库链路，并可由应用安装 LaunchDaemon；Windows 仍只有预览壳，缺少 WFP 执行层。真机流量验收、代码签名与公证尚未完成。
 
 ## 当前能力
 
@@ -11,14 +11,16 @@
 - 提供明确标记的实验性 `DIOCKILLSTATES` 调用，用于具备管理员授权的实验机。
 - 解析 Darwin PFLOG 的真实 action、地址、端口和规则信息；拒绝把普通网卡抓包当成防火墙日志。
 - 从已存在的 pflog 接口读取元数据；支持离线 classic pcap 解码。
-- 浏览器与 Tauri 接通 PFLOG 元数据读取及 SQLite 存储，自动选择已有日志接口；显示缺少接口、读取权限、未解码与内核丢弃状态，按 7/14/30 天清理日志。每批读取 1 秒，轮询间隔与未配置 `log` 的规则不在统计范围内；不是后台常驻采集器。
+- 后台服务 `port-guard-service` 在 macOS 上挂载独立 PF anchor、按策略启动 pflog 持续采集、写入 SQLite 事件库（聚合、扫描告警、保留与缺口记录）；桌面端与浏览器预览均可通过本机 Unix socket 查询服务状态、应用/撤销规则、读取事件与告警。
+- 当新策略把某个**单 IP 来源**移出白名单时，服务在挂载新规则后尝试对该来源、端口、协议发送精确状态清理请求（实验性 ABI；不执行全量状态清理，CIDR 来源无法枚举，实际撤权效果仍需真机流量验证）。
+- 应用内提醒：检测到新的拦截事件、采集停止或日志缺口时弹出 toast，并通过 macOS 通知中心发送系统通知（`osascript display notification`，不需要额外插件）；Windows 系统通知尚未接入。
 - 提供双端口 TCP 和单向 UDP 测试工具。
-- 提供 Tauri 2 桌面壳：React 界面通过受限 IPC 读写本机 SQLite，并由 Rust 侧复用规则校验；浏览器预览仍可独立运行。
+- 提供 Tauri 2 桌面壳：React 界面通过受限 IPC 读写本机 SQLite，并由 Rust 侧复用规则校验；端口规则页提供“系统防火墙执行”面板，可预览应用计划、确认应用、撤销规则；设置页显示后台服务状态、诊断项，并可在 macOS 上请求管理员授权安装/卸载 LaunchDaemon；访问日志页在服务可用时读取持续采集的事件与扫描告警。浏览器预览仍可独立运行。
 - 在“端口规则 → 电脑原有规则”中，根据后端运行系统自动读取原有防火墙规则，按允许、阻止、地址转换/端口转发、规则入口和其他配置分类，支持搜索、来源筛选和分页。
 
 系统规则读取为只读快照，不会导入应用白名单或修改防火墙。macOS 读取 `/etc/pf.conf` 及其 `load anchor` 引用文件、内核 PF 过滤/转发规则（递归 anchors）、应用防火墙状态与应用规则；配置文件与内核规则分别标记。Windows 使用 PowerShell `Get-NetFirewallRule -PolicyStore ActiveStore`，保留协议、地址、端口、应用、规则启用状态及配置文件信息。权限不足、超时和不支持的系统会显示明确的读取状态。Windows 读取器已做数据解析测试，仍需 Windows 实机验证。
 
-尚未完成系统规则挂载安装器、后台常驻服务、Windows 执行层和实机流量验收。原型有意不提供自动启用 PF、全量加载主规则集或全量清理状态的命令。不能仅凭语法检查或 ioctl 返回成功就宣布访问权限已撤销。
+尚未完成：Windows 执行层（WFP 过滤器与防火墙规则写入、Windows 事件采集、Windows 服务注册）、Windows 系统通知、macOS 真机流量验收（P0 尚未执行）、网段来源的精确撤权、代码签名与 macOS 公证。原型有意不提供自动启用 PF、全量加载主规则集或全量清理状态的命令。不能仅凭语法检查或 ioctl 返回成功就宣布访问权限已撤销。
 
 ## 界面设计预览
 
@@ -38,18 +40,36 @@ npm run dev    # 同时启动界面 :1420 与本机 API :1421
 
 ## 桌面端（Tauri 2 + SQLite）
 
-`src-tauri/` 按 [`docs/技术选型与验证计划.md`](docs/技术选型与验证计划.md) 的技术方向搭建，当前只覆盖桌面壳和本地存储：
+`src-tauri/` 按 [`docs/技术选型与验证计划.md`](docs/技术选型与验证计划.md) 的技术方向搭建：
 
 - React/TypeScript 界面运行在系统 WebView 中，浏览器预览仍可独立使用。
 - Rust 命令层调用 `pf-probe` 的规则核心重新校验端口、协议和 IP/CIDR，再写入 SQLite（rusqlite）；前端不能绕过校验。
-- 规则核心的 `render`/`preview_policy` 仍只生成独立的 anchor 预览，**不加载规则、不启用 PF、不请求管理员权限**（当前由 Rust 测试覆盖，尚未接到界面按钮）。
-- 后台服务、LaunchDaemon、PF 实际挂载、Windows WFP、真实日志和安装包仍未实现。
+- 桌面端通过 `src-tauri/src/service_client.rs` 使用 `port-guard-ipc` 帧协议连接后台服务（macOS：`/var/run/port-guard/service.sock`，开发环境自动回退到 `<项目目录>/.port-guard-dev/service.sock`，可用 `PORT_GUARD_SERVICE_SOCKET` 覆盖）。规则不会由界面进程直接写入系统；必须经后台服务校验、生成应用计划并由用户确认后挂载。
+- 后台服务二进制作为 Tauri `externalBin` sidecar 随安装包分发；macOS 安装包在设置页“后台服务管理”中请求管理员授权安装为 LaunchDaemon（`port-guard-service --install --user <uid>`），卸载使用 `--uninstall`。
+- `preview_policy` 仍只生成独立 anchor 预览文本。
+- 服务不可用（未安装、未启动）时，界面明确显示原因与安装入口，规则只保存在本机 SQLite，不会宣称已生效。
+
+macOS 真机挂载/撤销仍需管理员权限与流量验证；Windows 执行层（WFP）、Windows 命名管道传输与 Windows 服务注册仍未实现，Windows 安装包只包含界面、SQLite 与后台服务程序（Windows 平台会明确拒绝挂载规则）。
 
 前后台 IPC 契约、联调步骤与本轮验收结果见 [`docs/前后台联调.md`](docs/前后台联调.md)。
 
+### 后台服务开发联调（无管理员权限）
+
+```sh
+# 终端 1：启动开发模式服务（普通用户权限、不挂载规则、不采集真实流量）
+cargo run -p port-guard-service -- --dev
+
+# 终端 2：启动桌面端或浏览器预览，界面会自动发现 .port-guard-dev/service.sock
+python3 tools/desktop.py dev
+# 或
+python3 tools/web.py --dev
+```
+
+开发模式用于验证状态读取、诊断、事件查询与告警确认；`plan_apply`/`apply` 会被服务以“开发模式不采集真实流量”拒绝，这是预期行为。要验证真实挂载，请在 macOS 上构建安装包并通过设置页安装后台服务（或由管理员直接运行 `port-guard-service --install --user <uid>`）。
+
 ### Windows 现状
 
-- 预览包（界面 + SQLite）通过 `.github/workflows/windows-build.yml` 在 `windows-latest` 上验证；每次 push/PR 运行 `cargo test --workspace`，手动触发可构建 NSIS 安装包。推送版本标签后，Release 工作流自动构建并发布安装包。产物不包含 WFP 执行层，因此不会拦截任何流量。
+- 预览包（界面 + SQLite + 后台服务 sidecar）通过 `.github/workflows/windows-build.yml` 在 `windows-latest` 上验证；每次 push/PR 运行 `cargo test --workspace`，手动触发可构建 NSIS 安装包。推送版本标签后，Release 工作流自动构建并发布安装包。产物不包含 WFP 执行层，因此不会拦截任何流量。
 - `doctor`、`check`、`plan-update`、`kill` 只在 macOS 可用；在 Windows 上执行会返回明确的“仅 macOS”错误，而不是找不到 `pfctl` 的模糊失败。`render`、`decode` 和桌面壳在各平台都可用。
 - 界面的设备名、引擎名、日志源与首次演示数据按平台渲染：Windows 显示 `WFP` / `WFP 事件` / “这台 PC”，macOS 显示 `PF` / `PF 日志` / “这台 Mac”。
 - `bundle.targets` 为 `all`，Windows 安装器使用 `embedBootstrapper`（未内嵌 WebView2 离线包，目标机缺少 WebView2 时需要联网）。产物未做代码签名，Windows 会提示 SmartScreen“未知发布者”。
@@ -69,11 +89,11 @@ npm --prefix ui run build
 python3 tools/desktop.py build --no-bundle
 ```
 
-`tools/desktop.py` 与 `tools/dev.py` 共用 `.local-toolchain.json` 的本地 Rust 工具链配置。SQLite 文件位于系统应用数据目录，实际路径显示在设置页“运行状态”中；删除它等同于清空本机预览数据。
+`tools/desktop.py` 与 `tools/dev.py` 共用 `.local-toolchain.json` 的本地 Rust 工具链配置；`build`/`dev` 会先通过 `tools/release.py sidecar <target>` 构建后台服务 sidecar 到 `src-tauri/binaries/`，再调用 Tauri（`externalBin` 需要该文件存在）。SQLite 文件位于系统应用数据目录，实际路径显示在设置页“运行状态”中；删除它等同于清空本机预览数据。
 
 ## GitHub Releases
 
-推送 `v*` 版本标签后，[Release 工作流](https://github.com/Fankly/port-guard/actions/workflows/release.yml) 自动构建 Windows x64、Mac Apple 芯片和 Mac Intel 安装包，全部成功后发布到 [Releases](https://github.com/Fankly/port-guard/releases)，并附上更新说明与 SHA-256 校验文件。标签含 `-beta`、`-rc` 等后缀时自动标记为预发布。
+推送 `v*` 版本标签后，[Release 工作流](https://github.com/Fankly/port-guard/actions/workflows/release.yml) 自动构建 Windows x64、Mac Apple 芯片和 Mac Intel 安装包（每个平台先构建后台服务 sidecar），全部成功后发布到 [Releases](https://github.com/Fankly/port-guard/releases)，并附上更新说明与 SHA-256 校验文件。标签含 `-beta`、`-rc` 等后缀时自动标记为预发布。`tools/release.py prepare` 会同步全部 workspace crate 的版本号与 `Cargo.lock`。
 
 完整步骤、仅构建验证与失败重试见 [`docs/RELEASING.md`](docs/RELEASING.md)。
 
@@ -84,10 +104,13 @@ python3 tools/desktop.py build --no-bundle
 普通环境可直接执行：
 
 ```sh
+python3 tools/release.py sidecar "$(rustc -vV | sed -n 's/^host: //p')"
 cargo test --workspace
 cargo build
 python3 -m unittest discover -s tests -v
 ```
+
+桌面端把 `port-guard-service` 作为 Tauri `externalBin` 打包，Tauri 的构建脚本要求 `src-tauri/binaries/port-guard-service-<target-triple>` 已存在；首次运行 `cargo test --workspace` 前需要先执行上面的 `sidecar` 命令（`python3 tools/desktop.py build` 会自动执行）。
 
 当前机器使用工作目录内安装的 Rust，不修改全局环境。`.local-toolchain.json` 记录本机位置，已被 Git 忽略：
 

@@ -2510,7 +2510,9 @@ name = "port-guard-desktop"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "libc",
  "pf-probe",
+ "port-guard-ipc",
  "rusqlite",
  "serde",
  "serde_json",
@@ -2544,6 +2546,7 @@ name = "port-guard-service"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "ipnet",
  "libc",
  "pf-probe",
  "port-guard-events",

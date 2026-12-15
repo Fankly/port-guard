@@ -45,6 +45,8 @@ export function Sidebar({
   platform,
   systemReadStatus,
   systemRuleCount,
+  executionStatus = '待接入',
+  executionNote,
   onNavigate,
 }: {
   page: PageId
@@ -55,6 +57,8 @@ export function Sidebar({
   platform: PlatformId
   systemReadStatus: string
   systemRuleCount: number
+  executionStatus?: string
+  executionNote?: string
   onNavigate: (page: PageId) => void
 }) {
   const platformLabels = platformCopy(platform)
@@ -153,10 +157,11 @@ export function Sidebar({
           </div>
           <div className="mt-2 flex items-center justify-between gap-2 font-mono text-[12px] text-paper">
             <span>白名单执行</span>
-            <span className="border border-paper px-1 py-px">待接入</span>
+            <span className="border border-paper px-1 py-px">{executionStatus}</span>
           </div>
           <p className="mt-2 font-mono text-[12px] leading-[1.6] text-paper">
-            已读取 {systemRuleCount} 条原有规则。{activeCount > 0 ? `${activeCount} 条白名单配置待应用。` : '应用白名单尚未写入系统防火墙。'}
+            {executionNote ??
+              `已读取 ${systemRuleCount} 条原有规则。${activeCount > 0 ? `${activeCount} 条白名单配置待应用。` : '应用白名单尚未写入系统防火墙。'}`}
           </p>
           <button
             type="button"

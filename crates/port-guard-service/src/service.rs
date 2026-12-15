@@ -6,7 +6,7 @@
 //! than the whole context being behind one mutex: a slow query must not block a
 //! status poll or an audit write.
 
-use crate::collector::{Collector, CollectorCounters, CollectorHealth, EventSink, ObservationScope};
+use crate::collector::{Collector, CollectorCounters, CollectorHealth, EventSink};
 use crate::pipeline::{PipelineMetrics, SharedState, now_ms};
 use anyhow::{Result, ensure};
 use port_guard_events::{Protocol, RetentionPolicy, ScanConfig};
@@ -15,6 +15,7 @@ use port_guard_ipc::{
     Settings, TrustedUsers,
 };
 use port_guard_store::{AuditEntry, EventStore};
+use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
 
@@ -44,6 +45,18 @@ pub trait Platform: Send + Sync {
 
     /// Removes existing connection state for the managed ports.
     fn clear_state(&self, ports: &[u16]) -> Result<Vec<PortStateOutcome>>;
+
+    /// Removes existing state for sources that were just revoked by a policy
+    /// change. Platforms that cannot do exact per-source state removal keep the
+    /// default (nothing removed) and leave the honest `unsupported` report in
+    /// [`Self::clear_state`].
+    fn clear_states(
+        &self,
+        _policy: &PolicyRequest,
+        _targets: &[StateTarget],
+    ) -> Result<Vec<PortStateOutcome>> {
+        Ok(Vec::new())
+    }
 
     /// Starts the collector for this policy. The sink is where events go; the
     /// collector must never block on it.
@@ -77,6 +90,62 @@ pub struct PolicyService {
     pub enabled: bool,
 }
 
+/// One concrete source/port/protocol tuple whose permission was removed.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StateTarget {
+    pub source: IpAddr,
+    pub port: u16,
+    pub protocol: Protocol,
+}
+
+/// Computes which exact source endpoints lost their permission between two
+/// policies. Only single-IP allow entries can be targeted safely: CIDR entries
+/// may cover too many addresses to enumerate, so they are reported as a
+/// limitation rather than expanded.
+pub fn revoked_targets(previous: &PolicyRequest, next: &PolicyRequest) -> Vec<StateTarget> {
+    let mut targets = Vec::new();
+    for service in previous.services.iter().filter(|service| service.enabled) {
+        for protocol in &service.protocols {
+            for address in &service.allow {
+                let Ok(source) = address.parse::<IpAddr>() else {
+                    continue;
+                };
+                if !is_allowed(next, service.port, *protocol, source) {
+                    let target = StateTarget {
+                        source,
+                        port: service.port,
+                        protocol: *protocol,
+                    };
+                    if !targets.contains(&target) {
+                        targets.push(target);
+                    }
+                }
+            }
+        }
+    }
+    targets
+}
+
+fn is_allowed(policy: &PolicyRequest, port: u16, protocol: Protocol, source: IpAddr) -> bool {
+    policy
+        .services
+        .iter()
+        .filter(|service| {
+            service.enabled && service.port == port && service.protocols.contains(&protocol)
+        })
+        .any(|service| {
+            service.allow.iter().any(|entry| {
+                if let Ok(exact) = entry.parse::<IpAddr>() {
+                    exact == source
+                } else if let Ok(network) = entry.parse::<ipnet::IpNet>() {
+                    network.contains(&source)
+                } else {
+                    false
+                }
+            })
+        })
+}
+
 impl PolicyRequest {
     /// Content hash. Two applies of the same rules produce the same version, so
     /// a re-apply is a no-op instead of a state-clearing event.
@@ -101,6 +170,9 @@ pub struct ServiceContext {
     platform: Arc<dyn Platform>,
     pipeline_metrics: Mutex<PipelineMetrics>,
     policy: Mutex<Option<AppliedPolicy>>,
+    /// The last policy whose rules were actually mounted, used to compute what
+    /// a new apply revoked.
+    applied_request: Mutex<Option<PolicyRequest>>,
     /// Guards the one mutating operation at a time.
     applying: Mutex<()>,
     data_dir: PathBuf,
@@ -141,6 +213,7 @@ impl ServiceContext {
             platform,
             pipeline_metrics: Mutex::new(PipelineMetrics::default()),
             policy: Mutex::new(None),
+            applied_request: Mutex::new(None),
             applying: Mutex::new(()),
             data_dir,
             sink,
@@ -318,6 +391,7 @@ impl ServiceContext {
     pub fn apply(&self, policy: &PolicyRequest, confirm_token: &str) -> Result<ApplyResult> {
         ensure!(!policy.services.is_empty(), "策略中没有任何规则");
         let _guard = self.lock(&self.applying);
+        let previous = self.lock(&self.applied_request).clone();
         let mut result = self.platform.apply(policy, confirm_token)?;
         *self.lock(&self.policy) = Some(AppliedPolicy {
             version: result.policy_version.clone(),
@@ -326,6 +400,22 @@ impl ServiceContext {
             port_count: policy.services.len(),
         });
         if result.mounted {
+            // Revoke existing connections for sources that were removed. This
+            // runs after the new blocking rules are mounted and before the new
+            // policy is recorded as applied, so a failure is reported without
+            // pretending the old permission still exists.
+            if let Some(previous) = &previous {
+                let targets = revoked_targets(previous, policy);
+                if !targets.is_empty() {
+                    match self.platform.clear_states(policy, &targets) {
+                        Ok(outcomes) => result.state_clear.extend(outcomes),
+                        Err(error) => result
+                            .warnings
+                            .push(format!("撤销已有连接状态失败：{error:#}")),
+                    }
+                }
+            }
+            *self.lock(&self.applied_request) = Some(policy.clone());
             let ports: Vec<u16> = policy
                 .services
                 .iter()
@@ -364,6 +454,7 @@ impl ServiceContext {
         self.stop_collection("规则已撤销，采集停止");
         let cleared = self.platform.clear(policy_version)?;
         *self.lock(&self.policy) = None;
+        *self.lock(&self.applied_request) = None;
         Ok(cleared)
     }
 
@@ -665,6 +756,26 @@ pub mod test_support {
             Ok(Vec::new())
         }
 
+        fn clear_states(
+            &self,
+            _policy: &PolicyRequest,
+            targets: &[StateTarget],
+        ) -> Result<Vec<PortStateOutcome>> {
+            let mut counts: std::collections::BTreeMap<u16, u32> = std::collections::BTreeMap::new();
+            for target in targets {
+                *counts.entry(target.port).or_default() += 1;
+            }
+            Ok(counts
+                .into_iter()
+                .map(|(port, removed)| PortStateOutcome {
+                    port,
+                    removed,
+                    status: "ok".into(),
+                    detail: format!("测试平台清理 {removed} 个精确来源"),
+                })
+                .collect())
+        }
+
         fn start_collector(
             &self,
             _ports: &[u16],
@@ -882,4 +993,67 @@ pub mod test_support {
     /// Unused-import guard for types the tests refer to through `super::*`.
     #[allow(dead_code)]
     fn _types(_: AlertQuery, _: EventQuery, _: EventSummary) {}
+
+    fn policy_with(allow: &[&str], enabled: bool) -> PolicyRequest {
+        PolicyRequest {
+            interface: "en0".into(),
+            log_interface: "pflog0".into(),
+            services: vec![PolicyService {
+                id: "web".into(),
+                port: 8080,
+                protocols: vec![Protocol::Tcp],
+                allow: allow.iter().map(|value| (*value).to_string()).collect(),
+                enabled,
+            }],
+            canonical: "test".into(),
+        }
+    }
+
+    #[test]
+    fn revocation_targets_only_uncovered_single_ips() {
+        let previous = policy_with(&["192.168.1.10", "10.0.0.5", "10.0.0.0/24"], true);
+        let next = policy_with(&["192.168.1.0/24"], true);
+        assert_eq!(
+            revoked_targets(&previous, &next),
+            vec![StateTarget {
+                source: "10.0.0.5".parse().unwrap(),
+                port: 8080,
+                protocol: Protocol::Tcp,
+            }],
+            "10.0.0.5 is no longer covered; 192.168.1.10 is covered by the new CIDR and CIDR entries are not expanded"
+        );
+
+        // Disabling the rule revokes every concrete source.
+        let disabled = policy_with(&["192.168.1.10"], false);
+        assert_eq!(revoked_targets(&next, &disabled).len(), 0);
+        assert_eq!(
+            revoked_targets(&previous, &disabled)
+                .into_iter()
+                .map(|target| target.source.to_string())
+                .collect::<Vec<_>>(),
+            vec!["192.168.1.10", "10.0.0.5"]
+        );
+    }
+
+    #[test]
+    fn applying_a_smaller_whitelist_clears_revoked_states() {
+        let context = context();
+        let first = policy_with(&["192.168.1.10", "10.0.0.5"], true);
+        let token = format!("token-{}", first.version());
+        context.apply(&first, &token).unwrap();
+
+        let second = policy_with(&["192.168.1.0/24"], true);
+        let token = format!("token-{}", second.version());
+        let result = context.apply(&second, &token).unwrap();
+        assert_eq!(result.state_clear.len(), 1);
+        assert_eq!(result.state_clear[0].port, 8080);
+        assert_eq!(result.state_clear[0].removed, 1);
+        assert_eq!(result.state_clear[0].status, "ok");
+
+        // Clearing the policy forgets the previous request, so a later apply
+        // does not report revocations for a policy that is no longer mounted.
+        context.clear(None).unwrap();
+        let result = context.apply(&first, &format!("token-{}", first.version())).unwrap();
+        assert!(result.state_clear.is_empty());
+    }
 }

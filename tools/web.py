@@ -22,7 +22,12 @@ import threading
 
 ROOT = Path(__file__).resolve().parents[1]
 MAX_BODY = 1024 * 1024
-COMMANDS = {'load_state', 'save_state', 'reset_state', 'preview_policy', 'app_info', 'read_system_rules', 'read_access_logs'}
+COMMANDS = {
+    'load_state', 'save_state', 'reset_state', 'preview_policy', 'app_info',
+    'read_system_rules', 'read_access_logs', 'service_overview', 'plan_apply_rules',
+    'apply_rules', 'clear_rules', 'query_service_events', 'query_service_alerts',
+    'ack_service_alerts', 'install_service', 'uninstall_service', 'send_notification',
+}
 
 
 def port_number(value):

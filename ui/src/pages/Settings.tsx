@@ -17,10 +17,14 @@ import {
   Settings2,
   ShieldCheck,
   Terminal,
+  Wrench,
 } from 'lucide-react'
+import { useQueryClient } from '@tanstack/react-query'
 import { useEffect, useRef, useState } from 'react'
 import type { ReactNode } from 'react'
+import { toast } from 'sonner'
 import type { AppInfo } from '../bridge'
+import { installService, uninstallService } from '../bridge'
 import type { Operation, Preferences, Rule } from '../data'
 import { downloadFile, formatTime, toCsv } from '../data'
 import type { PlatformId } from '../lib/platform'
@@ -28,6 +32,7 @@ import { detectPlatform, platformCopy } from '../lib/platform'
 import { cn } from '../lib/utils'
 import { useReturnFocus } from '../hooks/use-return-focus'
 import { useAccessLogs } from '../hooks/use-access-logs'
+import { useServiceOverview } from '../hooks/use-service'
 import { ConfirmDialog } from '../components/feedback/confirm-dialog'
 import { PageHeader } from '../components/shared/page-header'
 import { Segmented } from '../components/shared/segmented'
@@ -92,8 +97,42 @@ export default function Settings({
   const failed = desktop && saved && saveState === 'error'
   const copy = platformCopy(detectPlatform(appInfo?.platform))
   const logs = useAccessLogs(!storageError)
+  const overview = useServiceOverview(!storageError)
+  const queryClient = useQueryClient()
+  const [serviceBusy, setServiceBusy] = useState(false)
+  const [confirmUninstall, setConfirmUninstall] = useState(false)
+  const serviceStatus = overview.data?.status ?? null
+  const serviceAvailable = overview.data?.available === true
+  const serviceMounted = serviceAvailable && serviceStatus?.policyMounted === true
   const interfaces = interfaceCatalog[copy.id]
   const logInterfaces = logs.data?.interfaces.length ? logs.data.interfaces : logInterfaceCatalog[copy.id]
+
+  async function handleInstallService() {
+    setServiceBusy(true)
+    try {
+      const message = await installService()
+      toast.success(message || '后台服务已安装并启动')
+      await queryClient.invalidateQueries({ queryKey: ['service-overview'] })
+    } catch (error) {
+      toast.error(`安装后台服务失败：${String(error)}`)
+    } finally {
+      setServiceBusy(false)
+    }
+  }
+
+  async function handleUninstallService() {
+    setServiceBusy(true)
+    try {
+      const message = await uninstallService()
+      setConfirmUninstall(false)
+      toast.success(message || '后台服务已移除')
+      await queryClient.invalidateQueries({ queryKey: ['service-overview'] })
+    } catch (error) {
+      toast.error(`卸载后台服务失败：${String(error)}`)
+    } finally {
+      setServiceBusy(false)
+    }
+  }
 
   const interfaceOptions = interfaces.some(item => item.value === draft.interface)
     ? interfaces
@@ -227,10 +266,10 @@ export default function Settings({
 
             <SettingRow
               title="登录后自动启动"
-              description="待接入：登录启动与后台常驻服务尚未实现。"
+              description="由后台服务安装状态决定：安装 LaunchDaemon 后随系统启动。"
             >
               <Switch
-                checked={false}
+                checked={serviceAvailable}
                 disabled
                 onCheckedChange={value => update('launchAtLogin', value)}
                 aria-label="登录后自动启动"
@@ -247,11 +286,10 @@ export default function Settings({
 
             <SettingRow
               title="拦截通知"
-              description="待接入：系统通知尚未实现。"
+              description="检测到新的拦截事件时弹出应用内提示，并发送系统通知（macOS 通知中心）。"
             >
               <Switch
-                checked={false}
-                disabled
+                checked={draft.notifyBlocked}
                 onCheckedChange={value => update('notifyBlocked', value)}
                 aria-label="拦截通知"
               />
@@ -259,11 +297,10 @@ export default function Settings({
 
             <SettingRow
               title="日志中断提醒"
-              description="待接入：系统通知尚未实现；采集异常会在日志页面显示。"
+              description="采集停止或出现日志缺口时弹出应用内提示，并发送系统通知（macOS 通知中心）。"
             >
               <Switch
-                checked={false}
-                disabled
+                checked={draft.notifyLogGap}
                 onCheckedChange={value => update('notifyLogGap', value)}
                 aria-label="日志中断提醒"
               />
@@ -291,35 +328,66 @@ export default function Settings({
               description={
                 storageError
                   ? '界面无法读取本机 SQLite，当前没有加载数据；重试成功后会自动恢复。'
-                  : desktop
-                    ? '界面已连接本机 Rust / SQLite；系统过滤层尚未接入。'
-                    : '这里是设计预览中的静态状态，尚未连接真实系统。'
+                  : serviceAvailable
+                    ? '界面已连接本机 Rust / SQLite 与后台服务。'
+                    : desktop
+                      ? '界面已连接本机 Rust / SQLite；后台服务尚未运行。'
+                      : '浏览器预览模式；后台服务状态来自本机 Rust 后端。'
               }
             />
             <div>
               <StatusRow
                 icon={<Settings2 className="size-3.5" strokeWidth={2.6} />}
                 label="后台服务"
-                detail={copy.serviceLabel}
-                value={copy.serviceStatus}
+                detail={
+                  serviceAvailable
+                    ? `${serviceStatus?.capabilities.platform ?? ''} · v${serviceStatus?.capabilities.serviceVersion ?? ''}`
+                    : overview.data?.socket ?? copy.serviceLabel
+                }
+                value={overview.isPending ? '检查中' : serviceAvailable ? '运行中' : '未运行'}
+                muted={!serviceAvailable}
+                error={!serviceAvailable && !overview.isPending}
               />
               <StatusRow
                 icon={<ShieldCheck className="size-3.5" strokeWidth={2.6} />}
                 label={`${copy.engineName} 引擎`}
-                detail={copy.engineDetail}
-                value={copy.engineStatus}
+                detail={
+                  serviceAvailable && serviceStatus
+                    ? `${serviceStatus.capabilities.collector} · ${serviceStatus.capabilities.observesAllInbound ? '全部入站' : '仅受管端口'}`
+                    : copy.engineDetail
+                }
+                value={
+                  serviceAvailable && serviceStatus
+                    ? serviceStatus.capabilities.canRemoveExistingState
+                      ? '可撤销状态'
+                      : '撤销受限'
+                    : '未接入'
+                }
+                muted={!serviceAvailable}
               />
               <StatusRow
                 icon={<ScrollText className="size-3.5" strokeWidth={2.6} />}
                 label="日志采集"
-                detail={logs.data?.interface ?? logs.data?.message ?? '检查本机日志源'}
+                detail={
+                  serviceAvailable
+                    ? serviceStatus?.collectorMessage ?? '—'
+                    : logs.data?.interface ?? logs.data?.message ?? '检查本机日志源'
+                }
                 value={logs.statusLabel}
+                muted={!serviceAvailable && logs.mode !== 'legacy'}
               />
               <StatusRow
                 icon={<Terminal className="size-3.5" strokeWidth={2.6} />}
                 label="主规则挂载"
-                detail={copy.rulesDetail}
-                value={copy.rulesStatus}
+                detail={
+                  serviceMounted
+                    ? `版本 ${serviceStatus?.policyVersion ?? '—'}`
+                    : serviceAvailable
+                      ? '当前规则尚未应用'
+                      : copy.rulesDetail
+                }
+                value={serviceMounted ? '已挂载' : '未挂载'}
+                muted={!serviceMounted}
               />
               <StatusRow
                 icon={<Database className="size-3.5" strokeWidth={2.6} />}
@@ -335,6 +403,88 @@ export default function Settings({
                 muted={!desktop || storageError}
                 error={storageError}
               />
+            </div>
+          </Card>
+
+          <Card>
+            <SectionHeader
+              icon={<Server className="size-5" strokeWidth={2.6} />}
+              title="后台服务管理"
+              description="后台服务以管理员权限运行，负责挂载规则和持续采集访问事件；界面只通过受限接口调用。"
+            />
+            <div className="space-y-3 px-4 py-4">
+              {overview.isPending ? (
+                <p className="font-mono text-[11px]">正在检查后台服务…</p>
+              ) : serviceAvailable ? (
+                <>
+                  <div className="flex flex-wrap items-center gap-2">
+                    <Button
+                      size="sm"
+                      variant="secondary"
+                      onClick={() => void overview.refetch()}
+                      disabled={overview.isFetching}
+                    >
+                      <Loader2 className={`size-3.5 ${overview.isFetching ? 'animate-spin' : ''}`} />
+                      刷新诊断
+                    </Button>
+                    <Button
+                      size="sm"
+                      variant="danger-ghost"
+                      onClick={() => setConfirmUninstall(true)}
+                      disabled={serviceBusy}
+                    >
+                      卸载后台服务
+                    </Button>
+                    <span className="font-mono text-[11px]">
+                      端点 {overview.data?.socket}
+                    </span>
+                  </div>
+                  {overview.data?.diagnostics && overview.data.diagnostics.length > 0 && (
+                    <ul className="divide-y-2 divide-ink border-2 border-ink bg-paper font-mono text-[11px]">
+                      {overview.data.diagnostics.map(item => (
+                        <li key={item.id} className="flex items-start gap-2 px-3 py-2">
+                          <span
+                            className={`mt-1 inline-block size-2 shrink-0 border border-ink ${
+                              item.status === 'ok'
+                                ? 'bg-acid-lime'
+                                : item.status === 'warn'
+                                  ? 'bg-tangerine'
+                                  : 'bg-hot-pink'
+                            }`}
+                          />
+                          <span className="min-w-0 flex-1 leading-[1.6]">
+                            <strong>{item.label}</strong>：{item.message}
+                            {item.remedy ? <span className="block">建议：{item.remedy}</span> : null}
+                          </span>
+                        </li>
+                      ))}
+                    </ul>
+                  )}
+                </>
+              ) : (
+                <>
+                  <p role="status" className="font-mono text-[11px] leading-[1.7]">
+                    {overview.data?.error ?? overview.error?.message ?? '后台服务未运行'}
+                  </p>
+                  {overview.data?.installSupported ? (
+                    <div className="flex flex-wrap items-center gap-3">
+                      <Button size="sm" onClick={() => void handleInstallService()} disabled={serviceBusy}>
+                        {serviceBusy ? <Loader2 className="size-3.5 animate-spin" /> : <Wrench className="size-3.5" />}
+                        {serviceBusy ? '正在请求管理员授权…' : '安装并启动后台服务'}
+                      </Button>
+                      <span className="font-mono text-[11px] leading-[1.6]">
+                        将请求管理员授权，把随应用打包的后台服务安装为 LaunchDaemon。
+                      </span>
+                    </div>
+                  ) : (
+                    <p className="border-2 border-ink bg-slab px-3 py-2 font-mono text-[11px] leading-[1.7]">
+                      {overview.data?.platform === 'windows'
+                        ? 'Windows 后台服务与 WFP 执行层尚未启用；当前只保存本机规则配置。'
+                        : '未找到随应用打包的后台服务程序。正式安装包会附带该程序；开发环境可先运行 python3 tools/desktop.py build 或手动启动 port-guard-service --dev，并通过 PORT_GUARD_SERVICE_SOCKET 指定 socket。'}
+                    </p>
+                  )}
+                </>
+              )}
             </div>
           </Card>
 
@@ -408,7 +558,7 @@ export default function Settings({
             <div className="flex items-start gap-2 border-t-2 border-ink px-4 py-3 font-mono text-[11px] leading-[1.6]">
               <Lock className="mt-0.5 size-3.5 shrink-0" strokeWidth={2.6} />
               <p>
-                当前页面不会修改 {copy.engineName}、不会安装服务，也不会调用任何管理员命令。
+                规则应用与后台服务安装通过受限接口执行，需要单独的系统授权；界面进程本身不会直接修改 {copy.engineName}。
               </p>
             </div>
           </Card>
@@ -507,6 +657,17 @@ export default function Settings({
             onReset()
             resetFocus.restore()
           }}
+        />
+      )}
+      {confirmUninstall && (
+        <ConfirmDialog
+          title="卸载后台服务？"
+          description="将停止并移除 LaunchDaemon 与服务程序，并清空本软件挂载的防火墙 anchor；事件数据库与日志保留。"
+          confirmLabel="卸载后台服务"
+          danger
+          busy={serviceBusy}
+          onCancel={() => setConfirmUninstall(false)}
+          onConfirm={() => void handleUninstallService()}
         />
       )}
     </div>

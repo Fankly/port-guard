@@ -11,6 +11,7 @@ import {
 } from 'lucide-react'
 import { useMemo, useState } from 'react'
 import type { ReactNode } from 'react'
+import { toast } from 'sonner'
 import {
   downloadFile,
   formatNumber,
@@ -121,12 +122,85 @@ export default function AccessLog({ platform }: { platform: PlatformId }) {
 
       <Card className="mb-5 space-y-2 bg-slab p-4">
         <div className="flex flex-wrap items-center justify-between gap-2">
-          <h2 className="text-sm font-bold">{logs.statusLabel}{logs.data?.interface ? ` · ${logs.data.interface}` : ''}</h2>
-          <Button size="sm" variant="secondary" disabled={logs.isFetching} onClick={() => void logs.refetch()}><RotateCw className="size-4" />{logs.isFetching ? '读取中' : '连接 / 重新读取'}</Button>
+          <h2 className="text-sm font-bold">
+            {logs.mode === 'service' ? '后台服务持续采集' : logs.statusLabel}
+            {logs.data?.interface ? ` · ${logs.data.interface}` : ''}
+          </h2>
+          <Button size="sm" variant="secondary" disabled={logs.isFetching} onClick={() => void logs.refetch()}>
+            <RotateCw className="size-4" />
+            {logs.isFetching ? '读取中' : logs.mode === 'service' ? '刷新事件' : '连接 / 重新读取'}
+          </Button>
         </div>
-        <p role="status" className="text-xs leading-relaxed">{logs.isError ? logs.error.message : logs.data?.message ?? '正在读取本机日志接口状态。'}</p>
-        {logs.data && <p className="text-xs">检查时间 {formatTime(new Date(logs.data.checkedAt))} · 未解码 {logs.data.undecodable} 条 · 内核丢弃 {logs.data.kernelDropped ?? '未知'} · 显示最近 1000 条已存储事件</p>}
+        <p role="status" className="text-xs leading-relaxed">
+          {logs.isError
+            ? logs.error?.message
+            : logs.mode === 'service'
+              ? logs.serviceMessage ?? '后台服务持续采集中。'
+              : logs.data?.message ?? '正在读取本机日志接口状态。'}
+        </p>
+        {logs.mode === 'service' && logs.serviceStatus ? (
+          <p className="text-xs">
+            今日 {formatNumber(logs.serviceStatus.eventsToday)} 条 · 丢弃 {logs.serviceStatus.droppedEvents} · 未解码 {logs.serviceStatus.undecodableEvents} · 缺口{' '}
+            {logs.serviceStatus.openGaps} · 保留 {logs.serviceStatus.retention.days} 天 · 聚合统计 {formatNumber(logs.serviceSummary?.total ?? 0)} 次访问（拦截 {formatNumber(logs.serviceSummary?.blocked ?? 0)}）
+          </p>
+        ) : logs.data ? (
+          <p className="text-xs">
+            检查时间 {formatTime(new Date(logs.data.checkedAt))} · 未解码 {logs.data.undecodable} 条 · 内核丢弃 {logs.data.kernelDropped ?? '未知'} · 显示最近 1000 条已存储事件
+          </p>
+        ) : null}
       </Card>
+
+      {logs.mode === 'service' && (logs.alerts.length > 0 || logs.unackedAlerts > 0) && (
+        <Card className="mb-5">
+          <div className="flex items-center justify-between gap-2 border-b-2 border-ink bg-slab px-4 py-3">
+            <h2 className="flex items-center gap-2 text-sm font-bold">
+              <ShieldAlert className="size-4" strokeWidth={2.6} />
+              扫描与异常访问告警
+            </h2>
+            <span className="border-2 border-ink bg-hot-pink px-1.5 py-px font-mono text-[11px] font-bold">
+              未确认 {logs.unackedAlerts}
+            </span>
+          </div>
+          <ul className="divide-y-2 divide-ink">
+            {logs.alerts.map(alert => (
+              <li key={alert.id} className="flex flex-col gap-2 px-4 py-3 sm:flex-row sm:items-center">
+                <div className="min-w-0 flex-1 font-mono text-[11px] leading-[1.6]">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <span className="border-2 border-ink bg-paper px-1.5 py-px font-bold">
+                      {alert.kind === 'port_scan'
+                        ? '端口扫描'
+                        : alert.kind === 'sequential_scan'
+                          ? '顺序扫描'
+                          : alert.kind === 'block_flood'
+                            ? '拦截洪泛'
+                            : '探测'}
+                    </span>
+                    <code className="font-bold">{alert.sourceIp}</code>
+                    <span className={`border border-ink px-1 py-px font-bold ${alert.severity === 'critical' ? 'bg-hot-pink' : alert.severity === 'warn' ? 'bg-tangerine' : 'bg-slab'}`}>
+                      {alert.severity}
+                    </span>
+                    {alert.ackedMs && <span className="text-ink/60">已确认</span>}
+                  </div>
+                  <p className="mt-1">
+                    {formatTime(new Date(alert.firstMs))} 起 · {alert.distinctPorts} 个端口 · 共 {formatNumber(alert.eventCount)} 次（拦截 {formatNumber(alert.blockedCount)}）· 出现 {alert.occurrences} 次
+                    {alert.evidence.ports.length > 0 ? ` · 端口 ${alert.evidence.ports.slice(0, 8).join('、')}${alert.evidence.ports.length > 8 ? '…' : ''}` : ''}
+                  </p>
+                </div>
+                {!alert.ackedMs && (
+                  <Button
+                    size="sm"
+                    variant="secondary"
+                    disabled={logs.alertsFetching}
+                    onClick={() => void logs.ackAlerts([alert.id]).catch(error => toast.error(String(error)))}
+                  >
+                    确认告警
+                  </Button>
+                )}
+              </li>
+            ))}
+          </ul>
+        </Card>
+      )}
 
       <Card className="mb-6 grid border-2 shadow-[8px_8px_0_0_#000] sm:grid-cols-[1.3fr_repeat(3,1fr)]">
         <div className="flex items-center gap-3 border-b-2 border-ink bg-ink px-4 py-4 text-paper sm:border-b-0 sm:border-r-2 sm:border-paper">
@@ -223,7 +297,9 @@ export default function AccessLog({ platform }: { platform: PlatformId }) {
         <div className="hidden overflow-x-auto md:block">
           <table className="w-full min-w-[680px] border-collapse text-left">
             <caption className="sr-only">
-              真实 PFLOG 元数据，包含时间、远端地址、本机端口、协议、结果和规则编号
+              {logs.mode === 'service'
+                ? '后台服务聚合的访问事件，包含时间、远端地址、本机端口、协议、结果和规则'
+                : '真实 PFLOG 元数据，包含时间、远端地址、本机端口、协议、结果和规则编号'}
             </caption>
             <thead>
               <tr className="border-b-2 border-ink bg-ink font-mono text-[11px] font-bold uppercase tracking-[0.12em] text-paper">
@@ -336,7 +412,9 @@ export default function AccessLog({ platform }: { platform: PlatformId }) {
 
         <footer className="flex flex-wrap items-center justify-between gap-2 border-t-2 border-ink bg-slab px-4 py-3 font-mono text-[11px] sm:px-5">
           <span className="font-bold">
-            共 {filtered.length} 条真实 PFLOG 事件
+            {logs.mode === 'service'
+              ? `共 ${filtered.length} 条服务端聚合事件（显示最近 ${formatNumber(500)} 条）`
+              : `共 ${filtered.length} 条真实 PFLOG 事件`}
           </span>
           <span className="inline-flex items-center gap-1.5 border border-ink bg-tangerine px-1.5 py-px font-bold">
             <span className="size-1.5 bg-ink" />
@@ -349,7 +427,9 @@ export default function AccessLog({ platform }: { platform: PlatformId }) {
         <Ban className="mt-0.5 size-4 shrink-0" strokeWidth={2.6} />
         <p className="font-mono text-[12px] leading-[1.7]">
           <strong className="font-bold">日志范围。</strong>
-          只保存已读取的 TCP/UDP PFLOG 元数据。未解码、内核丢弃和日志读取失败会单独显示；普通网卡数据不会作为防火墙裁决。
+          {logs.mode === 'service'
+            ? '事件由后台服务持续写入本机 SQLite；放行只代表过滤层允许，不代表服务一定响应成功。未配置的端口不会产生访问日志。'
+            : '只保存已读取的 TCP/UDP PFLOG 元数据。未解码、内核丢弃和日志读取失败会单独显示；普通网卡数据不会作为防火墙裁决。'}
         </p>
       </div>
     </div>
