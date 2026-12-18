@@ -5,12 +5,12 @@
 //! the query the UI would issue.
 
 use port_guard_events::{
-    AccessEvent, Action, Aggregator, Detector, Direction, EventQuery, Origin, Protocol, ScanConfig,
+    AccessEvent, Action, Detector, Direction, EventQuery, Origin, Protocol, ScanConfig,
 };
 use port_guard_service::collector::{Collector, CollectorCounters, CollectorHealth, EventSink, ObservationScope, StopFlag};
 use port_guard_service::pipeline::Pipeline;
 use port_guard_store::EventStore;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -36,9 +36,10 @@ fn event(source: &str, port: u16, ts: u64, action: Action) -> AccessEvent {
 }
 
 /// Emits a fixed script once, then stops.
+///
+/// The scripted events and the sink are consumed by the emitting thread, so the
+/// handle only needs what `Collector` reports on.
 struct ScriptedCollector {
-    events: Vec<AccessEvent>,
-    sink: Arc<dyn EventSink>,
     stop: StopFlag,
     emitted: Arc<std::sync::atomic::AtomicU64>,
 }
@@ -86,12 +87,7 @@ impl ScriptedCollector {
                 std::thread::sleep(Duration::from_micros(200));
             }
         });
-        Box::new(Self {
-            events: Vec::new(),
-            sink,
-            stop,
-            emitted,
-        })
+        Box::new(Self { stop, emitted })
     }
 }
 
@@ -217,9 +213,10 @@ fn shutdown_drains_rather_than_discarding_queued_events() {
 #[test]
 fn a_full_queue_reports_drops_instead_of_blocking() {
     let scope = ObservationScope::default();
-    let mut pipeline = Pipeline::with_state(Arc::new(
-        port_guard_service::pipeline::SharedState::new(scope),
-    ));
+    let pipeline =
+        Pipeline::with_state(Arc::new(port_guard_service::pipeline::SharedState::new(
+            scope,
+        )));
     // No ingest thread: nothing drains, so pushes must fail fast once full.
     let sink = pipeline.sink();
     let now = port_guard_service::pipeline::now_ms();

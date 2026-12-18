@@ -14,7 +14,10 @@ pub mod auth;
 pub mod frame;
 pub mod protocol;
 
-pub use auth::{MACOS_ADMIN_GID, PeerIdentity, Role, TrustedUsers, required_role, role};
+pub use auth::{
+    MACOS_ADMIN_GID, MACOS_ADMIN_GROUP, PeerIdentity, Role, TrustedUsers, group_members,
+    required_role, role,
+};
 pub use frame::{
     DEFAULT_MAX_FRAME_BYTES, FrameError, LENGTH_PREFIX_BYTES, decode_frame, encode_frame,
     read_frame, read_json_frame, write_frame, write_json_frame,

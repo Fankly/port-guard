@@ -9,6 +9,7 @@ from pathlib import Path
 import re
 import shutil
 import subprocess
+import sys
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -121,7 +122,13 @@ def collect(root, version, target):
 
 
 def cargo_environment(root):
-    """Matches tools/dev.py: use a workspace-local toolchain when configured."""
+    """Matches tools/dev.py: use a workspace-local toolchain when configured.
+
+    `.local-toolchain.json` is machine-specific and git-ignored, so a checkout
+    that has one may still be moved or copied to a machine where the recorded
+    path no longer exists. A stale entry falls back to the toolchain on PATH with
+    a warning instead of failing every build.
+    """
     env = os.environ.copy()
     config_path = root / ".local-toolchain.json"
     config = json.loads(config_path.read_text(encoding="utf-8")) if config_path.exists() else {}
@@ -129,17 +136,23 @@ def cargo_environment(root):
     if toolchain_root:
         toolchain_root = Path(toolchain_root)
         candidates = sorted((toolchain_root / "rustup/toolchains").glob("stable-*"))
-        if len(candidates) != 1:
-            raise ValueError("Expected one stable local Rust toolchain")
-        env["CARGO_HOME"] = env.get("CARGO_HOME", str(toolchain_root / "cargo"))
-        env["RUSTUP_HOME"] = str(toolchain_root / "rustup")
-        env["RUSTUP_TOOLCHAIN"] = candidates[0].name
-        exe = ".exe" if os.name == "nt" else ""
-        env["RUSTC"] = str(candidates[0] / "bin" / f"rustc{exe}")
-        env["RUSTDOC"] = str(candidates[0] / "bin" / f"rustdoc{exe}")
-        env["PATH"] = str(candidates[0] / "bin") + os.pathsep + env.get("PATH", "")
-        cargo = str(candidates[0] / "bin/cargo")
-    else:
+        if len(candidates) == 1:
+            env["CARGO_HOME"] = env.get("CARGO_HOME", str(toolchain_root / "cargo"))
+            env["RUSTUP_HOME"] = str(toolchain_root / "rustup")
+            env["RUSTUP_TOOLCHAIN"] = candidates[0].name
+            exe = ".exe" if os.name == "nt" else ""
+            env["RUSTC"] = str(candidates[0] / "bin" / f"rustc{exe}")
+            env["RUSTDOC"] = str(candidates[0] / "bin" / f"rustdoc{exe}")
+            env["PATH"] = str(candidates[0] / "bin") + os.pathsep + env.get("PATH", "")
+            cargo = str(candidates[0] / "bin/cargo")
+        else:
+            print(
+                f"warning: {toolchain_root} does not contain exactly one stable toolchain; "
+                "falling back to the toolchain on PATH",
+                file=sys.stderr,
+            )
+            toolchain_root = None
+    if not toolchain_root:
         cargo = shutil.which("cargo")
         if not cargo:
             raise ValueError("Install Rust, or set PORT_GUARD_TOOLCHAIN to a local rustup directory")

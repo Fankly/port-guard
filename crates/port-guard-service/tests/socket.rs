@@ -96,7 +96,7 @@ fn a_real_client_gets_real_peer_credentials_and_a_status() {
     // elevate, so the uid is the invoking user's.
     let uid = unsafe { libc_geteuid() };
     let peer = Peer {
-        identity: PeerIdentity::macos(uid, 20),
+        identity: PeerIdentity::macos(uid, false),
     };
     let trusted = TrustedUsers::default().with(uid.to_string());
     let context = context_for(peer, trusted);
@@ -134,15 +134,23 @@ fn the_socket_authorizes_the_real_caller_not_the_socket_permissions() {
     let socket = directory.path().join("service.sock");
     let uid = unsafe { libc_geteuid() };
 
-    // The context's peer is a plain local user whose id is NOT in the trusted
-    // list, so it must be able to read and must not be able to mutate. The socket
-    // itself is world-writable on purpose, to prove that file permissions are not
-    // what grants admin.
-    let untrusted = if uid == 12345 { 12346 } else { 12345 };
+    // The transport replaced the context's placeholder identity with the real
+    // caller's credentials, so what this test observes is the *actual*
+    // authorization for whoever runs it:
+    //
+    // * every local account may read, whatever the file mode says;
+    // * only an administrator may mutate, and the socket being 0666 grants
+    //   nothing. A machine where the invoking user is not in `admin` proves the
+    //   refusal; one where it is cannot, so the assertion below adapts instead of
+    //   asserting a role the account does not have.
+    //
+    // The trusted list deliberately names a *different* account: trusting the
+    // caller is not what this test is about.
     let peer = Peer {
-        identity: PeerIdentity::macos(untrusted, 20),
+        identity: PeerIdentity::macos(uid, false),
     };
     let context = context_for(peer, TrustedUsers::default().with("some-other-user"));
+    let caller_is_admin = port_guard_service::groups::is_admin_member(uid);
 
     let path = socket.clone();
     std::thread::spawn(move || {
@@ -171,11 +179,21 @@ fn the_socket_authorizes_the_real_caller_not_the_socket_permissions() {
         ],
     );
     assert!(responses[0].is_ok(), "reading must be allowed");
-    assert_eq!(
-        responses[1].error.as_ref().unwrap().code,
-        ErrorCode::NotAuthorized,
-        "mutating must be refused"
-    );
+    if caller_is_admin {
+        // An administrator may mutate; the point here is that the *socket mode*
+        // did not decide it, the peer's group membership did.
+        assert!(
+            responses[1].is_ok(),
+            "an administrator should be allowed to mutate: {:?}",
+            responses[1].error
+        );
+    } else {
+        assert_eq!(
+            responses[1].error.as_ref().unwrap().code,
+            ErrorCode::NotAuthorized,
+            "a non-administrator must be refused even though the socket is 0666"
+        );
+    }
 }
 
 #[test]
@@ -184,7 +202,7 @@ fn a_page_of_events_survives_the_socket_round_trip() {
     let socket = directory.path().join("service.sock");
     let uid = unsafe { libc_geteuid() };
     let peer = Peer {
-        identity: PeerIdentity::macos(uid, 20),
+        identity: PeerIdentity::macos(uid, false),
     };
     let context = context_for(peer, TrustedUsers::default().with(uid.to_string()));
 
@@ -248,7 +266,7 @@ fn an_oversized_frame_is_refused_and_the_service_survives() {
     let socket = directory.path().join("service.sock");
     let uid = unsafe { libc_geteuid() };
     let peer = Peer {
-        identity: PeerIdentity::macos(uid, 20),
+        identity: PeerIdentity::macos(uid, false),
     };
     let context = context_for(peer, TrustedUsers::default().with(uid.to_string()));
     let path = socket.clone();
@@ -287,7 +305,7 @@ fn a_client_that_stalls_is_evicted_and_the_next_one_is_served() {
     let socket = directory.path().join("service.sock");
     let uid = unsafe { libc_geteuid() };
     let peer = Peer {
-        identity: PeerIdentity::macos(uid, 20),
+        identity: PeerIdentity::macos(uid, false),
     };
     let context = context_for(peer, TrustedUsers::default().with(uid.to_string()));
     let path = socket.clone();
@@ -323,7 +341,7 @@ fn a_closed_connection_does_not_block_the_next() {
     let socket = directory.path().join("service.sock");
     let uid = unsafe { libc_geteuid() };
     let peer = Peer {
-        identity: PeerIdentity::macos(uid, 20),
+        identity: PeerIdentity::macos(uid, false),
     };
     let context = context_for(peer, TrustedUsers::default().with(uid.to_string()));
     let path = socket.clone();

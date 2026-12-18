@@ -290,18 +290,16 @@ fn read_pf_config(
                 let tokens = tokens(&statement);
                 if tokens.first().map(String::as_str) == Some("load")
                     && tokens.get(1).map(String::as_str) == Some("anchor")
+                    && let Some(index) = tokens.iter().position(|token| token == "from")
+                    && let Some(file) = tokens.get(index + 1)
                 {
-                    if let Some(index) = tokens.iter().position(|token| token == "from") {
-                        if let Some(file) = tokens.get(index + 1) {
-                            let next = PathBuf::from(file);
-                            let next = if next.is_absolute() {
-                                next
-                            } else {
-                                path.parent().unwrap_or(Path::new("/etc")).join(next)
-                            };
-                            read_pf_config(inventory, &next, visited, depth + 1);
-                        }
-                    }
+                    let next = PathBuf::from(file);
+                    let next = if next.is_absolute() {
+                        next
+                    } else {
+                        path.parent().unwrap_or(Path::new("/etc")).join(next)
+                    };
+                    read_pf_config(inventory, &next, visited, depth + 1);
                 }
             }
         }

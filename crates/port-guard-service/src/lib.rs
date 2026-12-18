@@ -19,6 +19,7 @@
 //! | [`platform`] | no: needs root / a real firewall |
 
 pub mod collector;
+pub mod groups;
 pub mod handler;
 pub mod pipeline;
 pub mod platform;

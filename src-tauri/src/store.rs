@@ -155,8 +155,21 @@ impl Store {
         &self.path
     }
 
+    /// Locks the connection, recovering from a poisoned mutex.
+    ///
+    /// Poisoning only means a previous caller panicked while holding the lock;
+    /// SQLite's own state is still consistent, because every mutation runs in a
+    /// transaction that either committed or rolled back. Refusing every later
+    /// request would leave the app permanently broken, so the guard is taken
+    /// anyway — the same policy the background service uses.
+    fn lock(&self) -> std::sync::MutexGuard<'_, Connection> {
+        self.connection
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
     pub fn load(&self) -> Result<Option<PreviewState>> {
-        let connection = self.connection.lock().expect("数据库连接锁已损坏");
+        let connection = self.lock();
         let rules = Self::read_rules(&connection)?;
         let operations = Self::read_operations(&connection)?;
         let preferences = Self::read_preferences(&connection)?;
@@ -172,7 +185,7 @@ impl Store {
 
     pub fn save(&self, state: &PreviewState) -> Result<()> {
         validate(state)?;
-        let mut connection = self.connection.lock().expect("数据库连接锁已损坏");
+        let mut connection = self.lock();
         let transaction = connection.transaction()?;
         transaction.execute("DELETE FROM sources", [])?;
         transaction.execute("DELETE FROM rules", [])?;
@@ -238,7 +251,7 @@ impl Store {
     }
 
     pub fn reset(&self) -> Result<()> {
-        let mut connection = self.connection.lock().expect("数据库连接锁已损坏");
+        let mut connection = self.lock();
         let transaction = connection.transaction()?;
         transaction.execute_batch(
             "DELETE FROM sources; DELETE FROM rules; DELETE FROM operations; DELETE FROM preferences; DELETE FROM access_events;",
@@ -249,7 +262,7 @@ impl Store {
 
     pub fn access_records(&self, events: &[AccessRecord], retention_days: u64, now_ms: u64) -> Result<Vec<AccessRecord>> {
         ensure!([7, 14, 30].contains(&retention_days), "日志保留天数无效");
-        let mut connection = self.connection.lock().expect("数据库连接锁已损坏");
+        let mut connection = self.lock();
         let transaction = connection.transaction()?;
         for event in events {
             transaction.execute("INSERT OR IGNORE INTO access_events (id,timestamp_ms,data) VALUES (?1,?2,?3)", params![event.id, event.timestamp_ms, serde_json::to_string(event)?])?;

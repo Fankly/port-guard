@@ -7,6 +7,10 @@
     "node": ">=20.19"
   },
   "scripts": {
+    "predev": "node scripts/check-node.mjs",
+    "predev:ui": "node scripts/check-node.mjs",
+    "prebuild": "node scripts/check-node.mjs",
+    "prepreview": "node scripts/check-node.mjs",
     "dev": "python3 ../tools/web.py --dev",
     "dev:ui": "vite --host 127.0.0.1 --strictPort",
     "build": "tsc -b && vite build",

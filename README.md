@@ -22,6 +22,8 @@
 
 尚未完成：Windows 执行层（WFP 过滤器与防火墙规则写入、Windows 事件采集、Windows 服务注册）、Windows 系统通知、macOS 真机流量验收（P0 尚未执行）、网段来源的精确撤权、代码签名与 macOS 公证。原型有意不提供自动启用 PF、全量加载主规则集或全量清理状态的命令。不能仅凭语法检查或 ioctl 返回成功就宣布访问权限已撤销。
 
+**卸载会清空本应用的 anchor**：设置页卸载后台服务时，服务执行 `pfctl -a dev.portguard -F all` 移除 `dev.portguard` anchor 下的全部规则，并删除 `/etc/pf.anchors/dev.portguard`。它不会触碰主规则集或其他 anchor，但“清空 anchor”确实是一次全量删除；若你手工往该 anchor 里加过规则，卸载时这些规则也会一并消失。事件数据库和日志保留在数据目录，不会删除。
+
 ## 界面设计预览
 
 `ui/` 是 React + TypeScript 的界面（Tailwind CSS 4 + Radix UI/shadcn 风格组件 + Motion + Zustand + TanStack Query + Recharts），包含总览、端口规则、访问日志、操作日志、设置五个页面和规则编辑抽屉。浏览器通过本机回环 HTTP 后端读取系统规则及 SQLite，Tauri 桌面端通过 IPC 访问相同 Rust 逻辑；空数据库不写入演示规则。
@@ -45,7 +47,7 @@ npm run dev    # 同时启动界面 :1420 与本机 API :1421
 - React/TypeScript 界面运行在系统 WebView 中，浏览器预览仍可独立使用。
 - Rust 命令层调用 `pf-probe` 的规则核心重新校验端口、协议和 IP/CIDR，再写入 SQLite（rusqlite）；前端不能绕过校验。
 - 桌面端通过 `src-tauri/src/service_client.rs` 使用 `port-guard-ipc` 帧协议连接后台服务（macOS：`/var/run/port-guard/service.sock`，开发环境自动回退到 `<项目目录>/.port-guard-dev/service.sock`，可用 `PORT_GUARD_SERVICE_SOCKET` 覆盖）。规则不会由界面进程直接写入系统；必须经后台服务校验、生成应用计划并由用户确认后挂载。
-- 后台服务二进制作为 Tauri `externalBin` sidecar 随安装包分发；macOS 安装包在设置页“后台服务管理”中请求管理员授权安装为 LaunchDaemon（`port-guard-service --install --user <uid>`），卸载使用 `--uninstall`。
+- 后台服务二进制作为 Tauri `externalBin` sidecar 随安装包分发；macOS 安装包在设置页“后台服务管理”中请求管理员授权安装为 LaunchDaemon（`port-guard-service --install --user <uid>`），卸载使用 `--uninstall`（会清空 `dev.portguard` anchor，详见上文说明）。
 - `preview_policy` 仍只生成独立 anchor 预览文本。
 - 服务不可用（未安装、未启动）时，界面明确显示原因与安装入口，规则只保存在本机 SQLite，不会宣称已生效。
 

@@ -161,8 +161,8 @@ impl Stream {
     fn connect(path: &Path) -> Result<Self, String> {
         #[cfg(unix)]
         {
-            let stream = std::os::unix::net::UnixStream::connect(path)
-                .map_err(|error| error.to_string())?;
+            let stream =
+                std::os::unix::net::UnixStream::connect(path).map_err(|error| error.to_string())?;
             let _ = stream.set_read_timeout(Some(CALL_TIMEOUT));
             let _ = stream.set_write_timeout(Some(CALL_TIMEOUT));
             Ok(Self::Unix(stream))
@@ -261,6 +261,12 @@ fn apply_params(state: &PreviewState, confirm_token: &str) -> Result<Value, Stri
 
 /// Path of the sidecar service binary bundled with the app, if this build has
 /// one. Tauri places external binaries next to the main executable.
+///
+/// The result is eventually handed to `osascript … with administrator
+/// privileges`, so it must only ever name a file this application shipped. The
+/// candidate is therefore restricted to the bundle's own executable directory
+/// and must be a regular file — never a symlink, which an unprivileged user
+/// could point at anything in a writable location.
 pub fn sidecar_binary() -> Option<PathBuf> {
     let exe = std::env::current_exe().ok()?;
     let directory = exe.parent()?;
@@ -272,7 +278,12 @@ pub fn sidecar_binary() -> Option<PathBuf> {
     names
         .iter()
         .map(|name| directory.join(name))
-        .find(|path| path.is_file())
+        .find(|path| is_regular_file(path))
+}
+
+/// True when `path` is a regular file, following no symlinks.
+fn is_regular_file(path: &Path) -> bool {
+    std::fs::symlink_metadata(path).is_ok_and(|metadata| metadata.file_type().is_file())
 }
 
 pub fn overview() -> ServiceOverview {
@@ -400,24 +411,56 @@ pub fn set_settings(settings: &Value) -> Result<Value, String> {
         .map_err(|error| error.to_string())
 }
 
-fn shell_quote(value: &str) -> String {
-    format!("'{}'", value.replace('\'', "'\\''"))
+/// Escapes a value for an AppleScript string literal.
+///
+/// AppleScript strings do not process `\n` inside literals, but they do treat a
+/// backslash as an escape introducer, so both `\\` and `"` must be doubled.
+fn applescript_quote(value: &str) -> String {
+    // AppleScript treats the backslash as an escape introducer, so it must be
+    // doubled *before* quotes are escaped; a single pass would double the
+    // backslashes this second step introduces.
+    let escaped_backslashes = value.replace('\\', "\\\\");
+    escaped_backslashes.replace('"', "\\\"")
 }
 
-fn applescript_escape(value: &str) -> String {
-    value.replace('\\', "\\\\").replace('"', "\\\"")
-}
-
-/// Runs a command with macOS administrator authorization via osascript.
+/// Builds the AppleScript that runs `program` with `arguments` as administrator.
+///
+/// Kept separate from the process spawn so the exact script text can be asserted
+/// in tests without an authorization dialog.
+///
+/// The script never interpolates the program path or arguments as shell syntax.
+/// It passes them as AppleScript string literals, and lets `quoted form of`
+/// produce the shell quoting. A path containing `"`, `;`, `$(...)` or a newline
+/// therefore stays a single word instead of becoming a command.
 #[cfg(target_os = "macos")]
-fn run_as_admin(command: &str) -> Result<String, String> {
-    let script = format!(
-        "do shell script \"{}\" with administrator privileges",
-        applescript_escape(command)
-    );
+fn admin_script(program: &Path, arguments: &[String]) -> String {
+    let program = applescript_quote(&program.display().to_string());
+    let arguments = arguments
+        .iter()
+        .map(|argument| format!("\"{}\"", applescript_quote(argument)))
+        .collect::<Vec<_>>()
+        .join(", ");
+    format!(
+        "set programPath to \"{program}\"\n\
+         set argumentList to {{{arguments}}}\n\
+         set commandText to quoted form of programPath\n\
+         repeat with anArgument in argumentList\n\
+         set commandText to commandText & space & quoted form of anArgument\n\
+         end repeat\n\
+         do shell script commandText with administrator privileges"
+    )
+}
+
+/// Runs the service binary with macOS administrator authorization.
+///
+/// The binary and its arguments reach `do shell script` as already-quoted words,
+/// so no argument is ever re-parsed as shell syntax.
+#[cfg(target_os = "macos")]
+fn run_as_admin(program: &Path, arguments: &[String]) -> Result<String, String> {
+    let script = admin_script(program, arguments);
     let output = std::process::Command::new("/usr/bin/osascript")
         .arg("-e")
-        .arg(script)
+        .arg(&script)
         .output()
         .map_err(|error| format!("无法启动管理员授权：{error}"))?;
     if !output.status.success() {
@@ -437,15 +480,22 @@ fn run_as_admin(command: &str) -> Result<String, String> {
 pub fn install_service() -> Result<String, String> {
     #[cfg(target_os = "macos")]
     {
-        let binary = sidecar_binary()
-            .ok_or_else(|| "未找到随应用打包的后台服务程序；开发环境请先构建 sidecar".to_string())?;
+        let binary = sidecar_binary().ok_or_else(|| {
+            "未找到随应用打包的后台服务程序；开发环境请先构建 sidecar".to_string()
+        })?;
         let uid = unsafe { libc::getuid() };
-        let command = format!("{} --install --user {uid}", shell_quote(&binary.display().to_string()));
-        run_as_admin(&command)
+        run_as_admin(
+            &binary,
+            &[
+                "--install".to_string(),
+                "--user".to_string(),
+                uid.to_string(),
+            ],
+        )
     }
     #[cfg(not(target_os = "macos"))]
     {
-        let _ = (shell_quote, applescript_escape);
+        let _ = applescript_quote;
         Err("当前平台的后台服务安装尚未启用；Windows 需要先完成 WFP 执行层与服务注册".into())
     }
 }
@@ -458,16 +508,29 @@ pub fn uninstall_service() -> Result<String, String> {
         let binary = if installed.is_file() {
             installed.to_path_buf()
         } else {
-            sidecar_binary()
-                .ok_or_else(|| "未找到已安装的后台服务程序".to_string())?
+            sidecar_binary().ok_or_else(|| "未找到已安装的后台服务程序".to_string())?
         };
-        let command = format!("{} --uninstall", shell_quote(&binary.display().to_string()));
-        run_as_admin(&command)
+        run_as_admin(&binary, &["--uninstall".to_string()])
     }
     #[cfg(not(target_os = "macos"))]
     {
-        let _ = (shell_quote, applescript_escape);
+        let _ = applescript_quote;
         Err("当前平台的后台服务卸载尚未启用".into())
+    }
+}
+
+impl ServiceClient {
+    /// Test seam: connect to a specific candidate list.
+    #[cfg(test)]
+    fn connect_default_with(candidates: &[PathBuf]) -> Result<Self, ServiceError> {
+        let mut last_error = String::from("未找到服务端点");
+        for path in candidates {
+            match Stream::connect(path) {
+                Ok(_) => return Ok(Self { path: path.clone() }),
+                Err(error) => last_error = error,
+            }
+        }
+        Err(ServiceError::Unavailable(last_error))
     }
 }
 
@@ -535,7 +598,11 @@ mod tests {
 
         let mut empty = state;
         empty.rules.clear();
-        assert!(policy_params(&empty).unwrap_err().contains("还没有任何端口规则"));
+        assert!(
+            policy_params(&empty)
+                .unwrap_err()
+                .contains("还没有任何端口规则")
+        );
     }
 
     #[test]
@@ -599,22 +666,71 @@ mod tests {
 
     #[test]
     fn shell_and_applescript_quoting_are_safe() {
-        assert_eq!(shell_quote("/tmp/a b's"), "'/tmp/a b'\\''s'");
-        assert_eq!(applescript_escape(r#"a"b\c"#), r#"a\"b\\c"#);
+        assert_eq!(applescript_quote(r#"a"b\c"#), r#"a\"b\\c"#);
     }
-}
 
-impl ServiceClient {
-    /// Test seam: connect to a specific candidate list.
-    #[cfg(test)]
-    fn connect_default_with(candidates: &[PathBuf]) -> Result<Self, ServiceError> {
-        let mut last_error = String::from("未找到服务端点");
-        for path in candidates {
-            match Stream::connect(path) {
-                Ok(_) => return Ok(Self { path: path.clone() }),
-                Err(error) => last_error = error,
-            }
-        }
-        Err(ServiceError::Unavailable(last_error))
+    /// Regression: the elevation script used to be
+    /// `do shell script "<path> --install ..."`, so a path containing `"` closed
+    /// the AppleScript string and everything after it became new script text —
+    /// which `do shell script` then ran as root.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_hostile_binary_path_cannot_add_script_commands() {
+        let hostile = Path::new(r#"/tmp/x" & (do shell script "touch /tmp/pwned") & ""#);
+        let script = admin_script(hostile, &["--install".to_string()]);
+
+        // The path may only appear inside a single quoted string literal; every
+        // `"` in it must be escaped, so the literal never terminates early.
+        assert!(
+            !script.contains(r#""/tmp/x" &"#),
+            "unescaped quote leaked into the script:\n{script}"
+        );
+        assert!(
+            script.contains(r#"/tmp/x\" & (do shell script \"touch /tmp/pwned\") & \"""#),
+            "the hostile path must stay inside the literal:\n{script}"
+        );
+        // Exactly one real statement executes: the final `do shell script`.
+        assert_eq!(
+            script.matches("do shell script ").count(),
+            2,
+            "only the intended invocation plus the quoted payload may match:\n{script}"
+        );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn install_arguments_are_passed_as_separate_words() {
+        let script = admin_script(
+            Path::new("/Applications/Port Guard.app/Contents/MacOS/port-guard-service"),
+            &[
+                "--install".to_string(),
+                "--user".to_string(),
+                "501".to_string(),
+            ],
+        );
+        assert!(script.contains(r#"set argumentList to {"--install", "--user", "501"}"#));
+        assert!(script.contains("quoted form of anArgument"));
+        assert!(
+            !script.contains("--install --user"),
+            "arguments must not be pre-joined into a shell string"
+        );
+    }
+
+    #[test]
+    fn a_symlinked_sidecar_is_not_accepted() {
+        // A symlink can be planted where the app looks; resolving it would hand
+        // an arbitrary target to the privileged installer.
+        let directory = tempfile::tempdir().unwrap();
+        let real = directory.path().join("elsewhere");
+        std::fs::write(&real, b"not the service").unwrap();
+        let link = directory.path().join("port-guard-service");
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        #[cfg(windows)]
+        std::os::windows::fs::symlink_file(&real, &link).unwrap();
+
+        assert!(!is_regular_file(&link), "a symlink must be refused");
+        assert!(is_regular_file(&real), "a regular file is accepted");
+        assert!(!is_regular_file(&directory.path().join("missing")));
     }
 }

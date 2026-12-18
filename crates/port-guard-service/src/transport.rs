@@ -46,9 +46,18 @@ pub struct Listener {
 impl Listener {
     /// Binds the platform endpoint. `path` is the socket path on macOS and is
     /// ignored on Windows, where the pipe name is fixed.
+    ///
+    /// The *socket* is deliberately world-writable: authorization is decided from
+    /// kernel-reported peer credentials, not from a file mode. The *parent
+    /// directory* is not: it is created 0755 and owned by the service's user, so
+    /// an ordinary user cannot pre-create the socket path, swap it for a symlink,
+    /// or replace the bind target before or after startup.
     pub fn bind(path: &std::path::Path) -> Result<Self> {
         #[cfg(unix)]
         {
+            if let Some(parent) = path.parent() {
+                prepare_socket_directory(parent)?;
+            }
             // A stale socket from a crash would make bind fail. Only remove the
             // file if nothing is listening on it.
             if path.exists() {
@@ -58,9 +67,6 @@ impl Listener {
                         std::fs::remove_file(path)?;
                     }
                 }
-            }
-            if let Some(parent) = path.parent() {
-                std::fs::create_dir_all(parent)?;
             }
             let inner = std::os::unix::net::UnixListener::bind(path)?;
             use std::os::unix::fs::PermissionsExt;
@@ -123,6 +129,54 @@ impl Drop for Listener {
         // Only remove the socket we created.
         let _ = std::fs::remove_file(&self.path);
     }
+}
+
+/// Creates the socket's parent directory if needed and makes sure no other user
+/// can get between the service and its own endpoint.
+///
+/// The directory is created with 0755 and must be owned by the effective user.
+/// If another user already created it (or took it over), startup fails instead
+/// of silently binding into a directory an attacker controls — that would let
+/// them replace the socket with their own listener and impersonate the service
+/// to the app, or read requests the app meant for the service.
+#[cfg(unix)]
+fn prepare_socket_directory(parent: &std::path::Path) -> Result<()> {
+    use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
+
+    if !parent.exists() {
+        std::fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o755)
+            .create(parent)
+            .map_err(|error| {
+                anyhow::anyhow!("无法创建 socket 目录 {}：{error}", parent.display())
+            })?;
+    }
+    let metadata = std::fs::metadata(parent)
+        .map_err(|error| anyhow::anyhow!("无法读取 socket 目录 {}：{error}", parent.display()))?;
+    if !metadata.is_dir() {
+        anyhow::bail!("socket 路径 {} 不是目录", parent.display());
+    }
+    // SAFETY: geteuid has no preconditions.
+    let owner = unsafe { libc::geteuid() };
+    if metadata.uid() != owner {
+        anyhow::bail!(
+            "socket 目录 {} 属于 uid {}，而不是当前服务 uid {}；拒绝在他人可写的目录中监听",
+            parent.display(),
+            metadata.uid(),
+            owner
+        );
+    }
+    // Group/other write would let another account add or replace entries.
+    let mode = metadata.permissions().mode() & 0o777;
+    if mode & 0o022 != 0 {
+        anyhow::bail!(
+            "socket 目录 {} 权限为 {:o}，其他用户可写；请改为 0755 后重试",
+            parent.display(),
+            mode
+        );
+    }
+    Ok(())
 }
 
 /// The platform stream, so timeouts and reads go to the same handle.
@@ -441,11 +495,18 @@ mod windows_pipe {
     }
 }
 
-/// Reads the connecting process's uid/gid from `LOCAL_PEERCRED`.
+/// Reads the connecting process's uid from `LOCAL_PEERCRED` and resolves real
+/// `admin` group membership from the system group database.
 ///
 /// If the kernel will not report credentials we return an empty identity, which
 /// `port_guard_ipc::role` maps to `Unknown` — every method is then refused. That
 /// is the safe direction of failure: we never fall back to "assume admin".
+///
+/// `LOCAL_PEERCRED` carries only the effective uid and the *primary* gid. The
+/// `admin` membership that actually grants administrator rights on macOS lives
+/// in the supplementary group list, so it must be looked up by user name. A
+/// failed lookup is not cached and yields `admin_group: false`, which downgrades
+/// the caller to `ReadOnly` rather than promoting it.
 #[cfg(target_os = "macos")]
 fn peer_credentials(stream: &std::os::unix::net::UnixStream) -> PeerIdentity {
     use std::os::fd::AsRawFd;
@@ -476,8 +537,7 @@ fn peer_credentials(stream: &std::os::unix::net::UnixStream) -> PeerIdentity {
     if result != 0 || (length as usize) < std::mem::size_of::<Xucred>() {
         return PeerIdentity::default();
     }
-    // The peer's primary gid is the first supplementary group in the structure.
-    PeerIdentity::macos(cred.cr_uid, cred.cr_groups[0])
+    PeerIdentity::macos(cred.cr_uid, crate::groups::is_admin_member(cred.cr_uid))
 }
 
 #[cfg(all(unix, not(target_os = "macos")))]
@@ -529,6 +589,29 @@ mod tests {
         let _listener = Listener::bind(&path).unwrap();
         let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode, 0o666, "authorization must not hinge on file mode");
+    }
+
+    #[test]
+    fn a_world_writable_socket_directory_is_refused() {
+        use std::os::unix::fs::PermissionsExt;
+        let directory = tempfile::tempdir().unwrap();
+        let parent = directory.path().join("run");
+        std::fs::create_dir(&parent).unwrap();
+        std::fs::set_permissions(&parent, std::fs::Permissions::from_mode(0o777)).unwrap();
+        let error = Listener::bind(&parent.join("service.sock"))
+            .err()
+            .expect("binding into a world-writable directory must fail");
+        assert!(error.to_string().contains("可写"), "{error}");
+    }
+
+    #[test]
+    fn a_missing_socket_directory_is_created_privately() {
+        use std::os::unix::fs::PermissionsExt;
+        let directory = tempfile::tempdir().unwrap();
+        let parent = directory.path().join("nested").join("run");
+        let _listener = Listener::bind(&parent.join("service.sock")).unwrap();
+        let mode = std::fs::metadata(&parent).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode & 0o022, 0, "created directory must not be writable by others");
     }
 
     #[test]

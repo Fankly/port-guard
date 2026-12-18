@@ -10,7 +10,19 @@ import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
 config = json.loads((ROOT / '.local-toolchain.json').read_text()) if (ROOT / '.local-toolchain.json').exists() else {}
-BIN = Path(os.environ.get('PF_PROBE_BIN', str(Path(config.get('target_dir', ROOT / 'target')) / 'debug/pf-probe')))
+# `.local-toolchain.json` is machine-specific and git-ignored. A `target_dir`
+# recorded on another machine must not become a hard failure here, so it is only
+# honoured when it actually exists.
+_configured = Path(config.get('target_dir', '')) if config.get('target_dir') else None
+_exe = '.exe' if os.name == 'nt' else ''
+# Only honour the configured directory when the binary is actually built there;
+# otherwise fall back to the workspace default.
+TARGET = (
+    _configured
+    if _configured and (_configured / 'debug' / f'pf-probe{_exe}').is_file()
+    else ROOT / 'target'
+)
+BIN = Path(os.environ.get('PF_PROBE_BIN', str(TARGET / 'debug/pf-probe')))
 
 
 def synthetic_pflog(action):

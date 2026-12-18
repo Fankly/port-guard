@@ -9,12 +9,58 @@
 //! The trusted user is the account that performed the install. It is recorded by
 //! the installer and can be extended later by an administrator; it is *not* "any
 //! local user".
+//!
+//! Admin rights come from *membership*, never from a gid number the transport
+//! happened to report. On macOS an administrator's primary group is normally
+//! `staff` (20) and the `admin` (80) membership lives in the supplementary
+//! group list, so comparing against `cr_groups[0]` both miss real admins and
+//! promote anyone whose primary gid is 80. The transport resolves real
+//! membership and hands the answer in through [`PeerIdentity::macos`].
 
 use serde::{Deserialize, Serialize};
 
-/// Conventional `admin` group id on macOS. Membership is additionally checked
-/// by the service against the real group database.
+/// Conventional `admin` group id on macOS.
+///
+/// This constant is only the *default lookup key*. It must never be compared
+/// against a reported primary gid: the service resolves membership against the
+/// real group database instead (see [`group_members`]).
 pub const MACOS_ADMIN_GID: u32 = 80;
+
+/// Name of the macOS administrator group.
+pub const MACOS_ADMIN_GROUP: &str = "admin";
+
+/// Parses `/etc/group`-style text and returns whether `user` is a member of the
+/// group with gid `gid`.
+///
+/// The database is parsed rather than queried so the rule is testable without
+/// touching the host's real accounts. A `user` that is numeric is matched
+/// against the member column verbatim *and* against the group's primary
+/// members cannot be decided here: only the supplementary member list lives in
+/// `/etc/group`.
+pub fn group_members(database: &str, gid: u32, user: &str) -> bool {
+    if user.is_empty() {
+        return false;
+    }
+    database.lines().any(|line| {
+        let line = line.split('#').next().unwrap_or("");
+        let mut fields = line.split(':');
+        // /etc/group is `name:password:gid:member,member,...`. The gid is the
+        // third field; the second is the (usually empty) group password.
+        let (Some(_name), Some(_password), Some(entry_gid), Some(members)) =
+            (fields.next(), fields.next(), fields.next(), fields.next())
+        else {
+            return false;
+        };
+        let Ok(entry_gid) = entry_gid.trim().parse::<u32>() else {
+            return false;
+        };
+        entry_gid == gid
+            && members
+                .split(',')
+                .map(str::trim)
+                .any(|member| !member.is_empty() && member == user)
+    })
+}
 
 /// What a caller is allowed to do.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
@@ -48,10 +94,12 @@ impl Role {
 
 /// Credentials as reported by the transport.
 ///
-/// On macOS these come from `LOCAL_PEERCRED`/`getpeereid`: the effective uid and
-/// primary gid. On Windows they come from the pipe's client impersonation token:
-/// the user SID plus an Administrators membership check. Both platforms fill the
-/// same struct so the rule below is identical.
+/// On macOS `LOCAL_PEERCRED` yields the effective uid only. Real group
+/// membership is *not* in that structure, so the transport resolves it against
+/// the system group database and passes the answer to [`PeerIdentity::macos`].
+/// On Windows the pipe's client impersonation token yields the user SID plus an
+/// Administrators membership check. Both platforms fill the same struct so the
+/// rule below is identical.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PeerIdentity {
@@ -68,15 +116,18 @@ pub struct PeerIdentity {
 }
 
 impl PeerIdentity {
-    /// `gid` is informational only: group membership is decided by the caller
-    /// (which can query the real group database), not by trusting a number the
-    /// peer reported.
-    pub fn macos(uid: u32, gid: u32) -> Self {
+    /// Builds an identity for a macOS peer.
+    ///
+    /// `admin_group` must come from a real group-database lookup keyed on the
+    /// user name, never from the peer's primary gid: an administrator's primary
+    /// group is usually `staff`, and a gid of 80 proves nothing about which
+    /// account is connecting.
+    pub fn macos(uid: u32, admin_group: bool) -> Self {
         Self {
             user: uid.to_string(),
             uid: Some(uid),
             privileged: uid == 0,
-            admin_group: gid == MACOS_ADMIN_GID,
+            admin_group,
         }
     }
 
@@ -113,7 +164,7 @@ impl TrustedUsers {
 }
 
 /// Resolves the caller's role. Order matters: privileged first, then any
-/// administrator, then the trusted install user, then read-only refuse.
+/// administrator, then the trusted install user, then read-only.
 pub fn role(peer: &PeerIdentity, trusted: &TrustedUsers) -> Role {
     if peer.privileged || peer.admin_group || trusted.contains(&peer.user) {
         return Role::Admin;
@@ -152,19 +203,63 @@ mod tests {
     use super::*;
     use crate::protocol::Method;
 
+    /// A plain local user: primary group `staff`, not in `admin`.
     fn macos_user(uid: u32) -> PeerIdentity {
-        PeerIdentity::macos(uid, 20)
+        PeerIdentity::macos(uid, false)
     }
 
     #[test]
     fn admin_group_is_admin() {
-        let peer = PeerIdentity {
-            user: "501".into(),
-            uid: Some(501),
-            privileged: false,
-            admin_group: true,
-        };
+        let peer = PeerIdentity::macos(501, true);
         assert_eq!(role(&peer, &TrustedUsers::default()), Role::Admin);
+    }
+
+    #[test]
+    fn a_primary_gid_of_80_is_not_by_itself_admin() {
+        // Regression: the old rule compared `gid == MACOS_ADMIN_GID`, which
+        // promoted any account whose *primary* group was 80 irrespective of
+        // whether it actually belongs to the admin group.
+        let peer = PeerIdentity::macos(777, false);
+        assert!(!peer.admin_group);
+        assert_eq!(role(&peer, &TrustedUsers::default()), Role::ReadOnly);
+    }
+
+    #[test]
+    fn a_real_admin_with_primary_group_staff_is_admin() {
+        // Administrators keep `staff` as their primary group; membership in
+        // `admin` is supplementary and must be resolved by name.
+        let peer = PeerIdentity::macos(501, true);
+        assert_eq!(role(&peer, &TrustedUsers::default()), Role::Admin);
+    }
+
+    #[test]
+    fn group_membership_is_read_from_the_member_column() {
+        let database = "# comment\nalice:x:20:alice\nstaff:x:20:root,alice\nadmin:x:80:root,bob\n";
+        assert!(group_members(database, 80, "bob"));
+        assert!(group_members(database, 80, "root"));
+        assert!(!group_members(database, 80, "alice"));
+        // The primary-group column is not membership: `staff:x:20:...` with gid
+        // 20 must not make alice an "admin" when asked about gid 80.
+        assert!(!group_members(database, MACOS_ADMIN_GID, "alice"));
+        assert!(!group_members(database, 80, ""));
+        assert!(!group_members("", 80, "bob"));
+        assert!(!group_members("malformed\n:::\n", 80, "bob"));
+    }
+
+    #[test]
+    fn group_membership_trims_and_ignores_blank_members() {
+        let database = "admin:x:80: alice , ,bob,\n";
+        assert!(group_members(database, 80, "alice"));
+        assert!(group_members(database, 80, "bob"));
+        assert!(!group_members(database, 80, " "));
+    }
+
+    #[test]
+    fn a_non_admin_supplementary_member_is_not_admin() {
+        // `_developer` (204) members are not administrators.
+        let database = "_developer:x:204:alice\nadmin:x:80:bob\n";
+        assert!(!group_members(database, MACOS_ADMIN_GID, "alice"));
+        assert!(group_members(database, MACOS_ADMIN_GID, "bob"));
     }
 
     #[test]

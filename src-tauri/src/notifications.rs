@@ -32,11 +32,13 @@ pub fn send(title: &str, body: &str) -> Result<(), String> {
 
 #[cfg(target_os = "macos")]
 fn escape(value: &str) -> String {
-    value
-        .replace('\\', "\\\\")
+    // Backslashes first: escaping quotes afterwards would otherwise double the
+    // backslashes this step introduces. Newlines become spaces because
+    // AppleScript string literals cannot span lines.
+    let escaped_backslashes = value.replace('\\', "\\\\");
+    escaped_backslashes
         .replace('"', "\\\"")
-        .replace('\n', " ")
-        .replace('\r', " ")
+        .replace(['\n', '\r'], " ")
 }
 
 #[cfg(test)]
