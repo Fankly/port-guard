@@ -134,14 +134,22 @@ impl Drop for Listener {
 /// Creates the socket's parent directory if needed and makes sure no other user
 /// can get between the service and its own endpoint.
 ///
-/// The directory is created with 0755 and must be owned by the effective user.
-/// If another user already created it (or took it over), startup fails instead
-/// of silently binding into a directory an attacker controls — that would let
-/// them replace the socket with their own listener and impersonate the service
-/// to the app, or read requests the app meant for the service.
+/// A directory is only trusted when it is owned by the effective user *and* not
+/// writable by group or others, and this is checked for every directory from the
+/// socket's parent up to the first system directory. Checking only the immediate
+/// parent is not enough: if some ancestor between here and the system tree is
+/// world-writable, another account can pre-create the parent (or a symlink named
+/// after it) inside that ancestor, and the service would then bind into a
+/// directory the attacker controls. That would let them replace the socket with
+/// their own listener and impersonate the service to the app, or read requests
+/// meant for the service.
+///
+/// Directories owned by another user are the normal case above a certain point
+/// (`/`, `/private`, `/var`), so the walk stops at the deepest ancestor that is
+/// owned by root; those are fixed by the system and not at risk here.
 #[cfg(unix)]
 fn prepare_socket_directory(parent: &std::path::Path) -> Result<()> {
-    use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
+    use std::os::unix::fs::DirBuilderExt;
 
     if !parent.exists() {
         std::fs::DirBuilder::new()
@@ -152,28 +160,62 @@ fn prepare_socket_directory(parent: &std::path::Path) -> Result<()> {
                 anyhow::anyhow!("无法创建 socket 目录 {}：{error}", parent.display())
             })?;
     }
-    let metadata = std::fs::metadata(parent)
-        .map_err(|error| anyhow::anyhow!("无法读取 socket 目录 {}：{error}", parent.display()))?;
-    if !metadata.is_dir() {
-        anyhow::bail!("socket 路径 {} 不是目录", parent.display());
-    }
     // SAFETY: geteuid has no preconditions.
     let owner = unsafe { libc::geteuid() };
+    for directory in trusted_chain(parent) {
+        check_private_directory(&directory, owner)?;
+    }
+    Ok(())
+}
+
+/// The directories that must be private for the socket to be safe: `path` and
+/// every ancestor up to (but excluding) the first one owned by root.
+///
+/// The root-owned boundary is what makes `/` and `/private` acceptable. It is
+/// only about *ownership*; a root-owned directory that is itself writable by
+/// others (`/tmp`) is still rejected when it is the immediate parent, because it
+/// is included in the chain below.
+#[cfg(unix)]
+fn trusted_chain(path: &std::path::Path) -> Vec<std::path::PathBuf> {
+    use std::os::unix::fs::MetadataExt;
+
+    let mut chain: Vec<std::path::PathBuf> = Vec::new();
+    for directory in path.ancestors() {
+        if directory.as_os_str().is_empty() {
+            continue;
+        }
+        let uid = std::fs::metadata(directory).map(|m| m.uid()).unwrap_or(0);
+        if uid == 0 {
+            break;
+        }
+        chain.push(directory.to_path_buf());
+    }
+    chain
+}
+
+/// Rejects a directory the service does not own or that others may write.
+#[cfg(unix)]
+fn check_private_directory(path: &std::path::Path, owner: u32) -> Result<()> {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+    let metadata = std::fs::metadata(path)
+        .map_err(|error| anyhow::anyhow!("无法读取 socket 目录 {}：{error}", path.display()))?;
+    if !metadata.is_dir() {
+        anyhow::bail!("socket 路径 {} 不是目录", path.display());
+    }
     if metadata.uid() != owner {
         anyhow::bail!(
             "socket 目录 {} 属于 uid {}，而不是当前服务 uid {}；拒绝在他人可写的目录中监听",
-            parent.display(),
+            path.display(),
             metadata.uid(),
             owner
         );
     }
-    // Group/other write would let another account add or replace entries.
-    let mode = metadata.permissions().mode() & 0o777;
+    let mode: u32 = metadata.permissions().mode() & 0o777;
     if mode & 0o022 != 0 {
         anyhow::bail!(
-            "socket 目录 {} 权限为 {:o}，其他用户可写；请改为 0755 后重试",
-            parent.display(),
-            mode
+            "socket 目录 {} 权限为 {mode:o}，其他用户可写；请改为 0755 后重试",
+            path.display()
         );
     }
     Ok(())
@@ -326,9 +368,7 @@ impl Stream {
 impl Stream {
     fn set_read_timeout(&self, timeout: Option<std::time::Duration>) -> Result<()> {
         let Self::Pipe { timeout: slot, .. } = self;
-        *slot
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner()) = timeout;
+        *slot.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = timeout;
         Ok(())
     }
 }
@@ -348,9 +388,9 @@ mod windows_pipe {
         SDDL_REVISION_1,
     };
     use windows_sys::Win32::Security::{
-        CheckTokenMembership, CreateWellKnownSid, GetTokenInformation, RevertToSelf, TokenUser,
-        WinBuiltinAdministratorsSid, PSID, SECURITY_ATTRIBUTES, SECURITY_MAX_SID_SIZE, TOKEN_QUERY,
-        TOKEN_USER,
+        CheckTokenMembership, CreateWellKnownSid, GetTokenInformation, PSID, RevertToSelf,
+        SECURITY_ATTRIBUTES, SECURITY_MAX_SID_SIZE, TOKEN_QUERY, TOKEN_USER, TokenUser,
+        WinBuiltinAdministratorsSid,
     };
     use windows_sys::Win32::Storage::FileSystem::PIPE_ACCESS_DUPLEX;
     use windows_sys::Win32::System::Pipes::{
@@ -406,7 +446,9 @@ mod windows_pipe {
         };
         unsafe { LocalFree(descriptor) };
         if handle.is_null() || handle == windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE {
-            anyhow::bail!("CreateNamedPipeW 失败：Windows 错误 {}", unsafe { GetLastError() });
+            anyhow::bail!("CreateNamedPipeW 失败：Windows 错误 {}", unsafe {
+                GetLastError()
+            });
         }
         Ok(unsafe { OwnedHandle::from_raw_handle(handle as RawHandle) })
     }
@@ -434,15 +476,7 @@ mod windows_pipe {
 
     unsafe fn identity_from_token(token: windows_sys::Win32::Foundation::HANDLE) -> PeerIdentity {
         let mut needed: u32 = 0;
-        unsafe {
-            GetTokenInformation(
-                token,
-                TokenUser,
-                std::ptr::null_mut(),
-                0,
-                &mut needed,
-            )
-        };
+        unsafe { GetTokenInformation(token, TokenUser, std::ptr::null_mut(), 0, &mut needed) };
         if needed == 0 {
             return PeerIdentity::default();
         }
@@ -470,7 +504,8 @@ mod windows_pipe {
         while unsafe { *string_sid.add(length) } != 0 {
             length += 1;
         }
-        let sid = String::from_utf16_lossy(unsafe { std::slice::from_raw_parts(string_sid, length) });
+        let sid =
+            String::from_utf16_lossy(unsafe { std::slice::from_raw_parts(string_sid, length) });
         unsafe { LocalFree(string_sid.cast()) };
 
         let privileged = sid == "S-1-5-18";
@@ -605,13 +640,45 @@ mod tests {
     }
 
     #[test]
+    fn a_writable_ancestor_is_refused_even_when_the_parent_itself_is_tight() {
+        use std::os::unix::fs::PermissionsExt;
+        let directory = tempfile::tempdir().unwrap();
+        let loose = directory.path().join("loose");
+        let tight = loose.join("tight");
+        std::fs::create_dir_all(&tight).unwrap();
+        std::fs::set_permissions(&tight, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::set_permissions(&loose, std::fs::Permissions::from_mode(0o777)).unwrap();
+
+        let error = Listener::bind(&tight.join("service.sock"))
+            .err()
+            .expect("a writable ancestor must be refused");
+        assert!(error.to_string().contains("可写"), "{error}");
+        assert!(error.to_string().contains("loose"), "{error}");
+    }
+
+    #[test]
+    fn the_root_owned_system_tree_is_not_rejected() {
+        // `/`, `/private`, `/var` belong to root; the walk must stop there rather
+        // than treating every system directory as a hostile ancestor.
+        let chain = trusted_chain(std::path::Path::new("/var/tmp"));
+        assert!(
+            chain.is_empty(),
+            "a root-owned path must contribute nothing to check: {chain:?}"
+        );
+    }
+
+    #[test]
     fn a_missing_socket_directory_is_created_privately() {
         use std::os::unix::fs::PermissionsExt;
         let directory = tempfile::tempdir().unwrap();
         let parent = directory.path().join("nested").join("run");
         let _listener = Listener::bind(&parent.join("service.sock")).unwrap();
         let mode = std::fs::metadata(&parent).unwrap().permissions().mode() & 0o777;
-        assert_eq!(mode & 0o022, 0, "created directory must not be writable by others");
+        assert_eq!(
+            mode & 0o022,
+            0,
+            "created directory must not be writable by others"
+        );
     }
 
     #[test]

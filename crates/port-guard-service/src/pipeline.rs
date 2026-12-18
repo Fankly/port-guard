@@ -230,9 +230,12 @@ impl Pipeline {
         let handle = thread::Builder::new()
             .name("port-guard-housekeeping".into())
             .spawn(move || {
+                // Wait in short slices rather than one long sleep, so shutdown is
+                // not delayed by a whole tick. A single `sleep(30s)` would make
+                // `shutdown()` — and therefore process exit on an error path —
+                // block for up to the full cadence.
                 while !stop.is_stopped() {
-                    thread::sleep(HOUSEKEEPING_TICK);
-                    if stop.is_stopped() {
+                    if !wait_until_stopped(&stop, HOUSEKEEPING_TICK) {
                         break;
                     }
                     let now = now_ms();
@@ -246,6 +249,10 @@ impl Pipeline {
         Ok(())
     }
 
+    /// Stops both threads and waits for them.
+    ///
+    /// Called explicitly on the normal exit path, where the caller wants the
+    /// queue drained before the process ends.
     pub fn shutdown(&mut self) {
         self.stop.stop();
         // Closing the sender lets the ingest thread drain and exit.
@@ -261,7 +268,34 @@ impl Pipeline {
 
 impl Drop for Pipeline {
     fn drop(&mut self) {
-        self.shutdown();
+        // Only signal, never join.
+        //
+        // `drop` runs on every exit path, including an early `?` return from
+        // start-up. Joining there would block that path until the threads noticed
+        // the flag, so a failed start-up would appear to hang instead of
+        // reporting its error. Closing the sender and setting the flag is what
+        // makes the threads terminate; the operating system reclaims them when
+        // the process exits.
+        self.stop.stop();
+        self.sender.take();
+    }
+}
+
+/// Sleeps for `total`, returning early when `stop` is set.
+///
+/// Returns `false` when the stop flag was set, so callers can break out.
+fn wait_until_stopped(stop: &StopFlag, total: Duration) -> bool {
+    const SLICE: Duration = Duration::from_millis(100);
+    let deadline = std::time::Instant::now() + total;
+    loop {
+        if stop.is_stopped() {
+            return false;
+        }
+        let now = std::time::Instant::now();
+        if now >= deadline {
+            return true;
+        }
+        thread::sleep(SLICE.min(deadline - now));
     }
 }
 
@@ -480,6 +514,28 @@ mod tests {
     fn now_ms_is_a_real_epoch_value() {
         let now = now_ms();
         assert!(now > 1_600_000_000_000, "{now} is not a 2020s epoch value");
+    }
+
+    /// Regression: `Drop` used to join the housekeeping thread, which sleeps for
+    /// a whole tick. An early `?` return from start-up therefore appeared to hang
+    /// for up to 30 seconds instead of reporting its error.
+    #[test]
+    fn dropping_an_unshut_pipeline_signals_instead_of_blocking() {
+        let mut pipeline = Pipeline::new(ObservationScope::default());
+        pipeline
+            .start_housekeeping(Arc::new(EventStore::in_memory().unwrap()), Default::default())
+            .unwrap();
+        let flag = pipeline.stop_flag();
+
+        let start = std::time::Instant::now();
+        drop(pipeline);
+        let elapsed = start.elapsed();
+
+        assert!(flag.is_stopped(), "the stop flag must be set on drop");
+        assert!(
+            elapsed < Duration::from_secs(1),
+            "drop must not wait for a housekeeping tick; took {elapsed:?}"
+        );
     }
 
     #[test]
